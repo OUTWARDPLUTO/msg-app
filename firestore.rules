@@ -2,7 +2,20 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ── Helper functions ──────────────────────────────────────────────────────
+    // ══════════════════════════════════════════════════════════════════════════
+    // Trust model
+    //  - users/{uid}.role + .gymId are the authorization anchor for every rule
+    //    below, so they may only be set to values the caller can PROVE:
+    //      owner   -> gyms/{gymId}.ownerUid == caller (ownerUid is immutable)
+    //      member  -> knows the gym's join code, or a member doc already exists
+    //      trainer -> knows the join code; staff powers need an owner-approved
+    //                 gyms/{gymId}/trainers/{uid} doc with status 'active'
+    //  - Money / entitlement fields (subscription, plan, gymCode, qrToken,
+    //    ownerUid) are written ONLY by the server (Admin SDK bypasses rules).
+    //  - Engagement scores are written ONLY by Cloud Functions.
+    // ══════════════════════════════════════════════════════════════════════════
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
     function isAuth() { return request.auth != null; }
     function isUser(uid) { return isAuth() && request.auth.uid == uid; }
 
@@ -10,180 +23,219 @@ service cloud.firestore {
       let path = /databases/$(database)/documents/users/$(request.auth.uid);
       return exists(path) ? get(path).data : null;
     }
-
     function userGymId() {
       let data = getUserData();
       return data != null && 'gymId' in data ? data.gymId : null;
     }
-
     function userRole() {
       let data = getUserData();
       return data != null && 'role' in data ? data.role : null;
     }
+    function gymDoc(gymId) { return get(/databases/$(database)/documents/gyms/$(gymId)).data; }
 
     function isOwnerOf(gymId) { return isAuth() && userGymId() == gymId && userRole() == 'owner'; }
-    function isTrainerOf(gymId) { return isAuth() && userGymId() == gymId && userRole() == 'trainer'; }
+    function isActiveTrainerOf(gymId) {
+      return isAuth() && userGymId() == gymId && userRole() == 'trainer' &&
+             exists(/databases/$(database)/documents/gyms/$(gymId)/trainers/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/gyms/$(gymId)/trainers/$(request.auth.uid)).data.status == 'active';
+    }
+    function isStaffOf(gymId) { return isOwnerOf(gymId) || isActiveTrainerOf(gymId); }
+    // Any user bound to the gym (owner / member / trainer). Used only for member-level data.
     function isMemberOf(gymId) { return isAuth() && userGymId() == gymId; }
 
-    // ── Users ─────────────────────────────────────────────────────────────────
-    // Users can read their own doc. They can create/update it, BUT they are strictly
-    // prohibited from modifying their own 'subscription' field (only backend can do this).
-    match /users/{uid} {
-      allow read:   if isUser(uid);
-      allow create: if isUser(uid) && !('subscription' in request.resource.data);
-      allow update: if (isUser(uid) && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['subscription']))) ||
-                       (isAuth() && 'gymId' in resource.data && (isOwnerOf(resource.data.gymId) || isTrainerOf(resource.data.gymId)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastActiveAt', 'inactivity']));
-      allow delete: if false;
-
-      // Device tokens — users may only manage their own devices
-      match /devices/{installationId} {
-        allow read, write: if isUser(uid);
-      }
-
-      // Notification preferences — users may only manage their own preferences
-      match /notificationPreferences/{docId} {
-        allow read, write: if isUser(uid);
-      }
+    // UTC calendar date as YYYY-MM-DD (matches new Date().toISOString().slice(0,10) in the client)
+    function todayUtc() {
+      return string(request.time.year()) + '-' +
+             (request.time.month() < 10 ? '0' : '') + string(request.time.month()) + '-' +
+             (request.time.day() < 10 ? '0' : '') + string(request.time.day());
     }
 
-        // ── Gyms ──────────────────────────────────────────────────────────────────
-    // Anyone authenticated can read a gym (needed for join-by-code lookup)
-    // Only the gym owner can update settings
+    // Can `uid` legitimately hold (role, gymId) as written in `d`?
+    function validRoleBinding(uid, d) {
+      return !('gymId' in d) || d.gymId == null
+        ? (!('role' in d) || d.role == 'member')
+        : ('role' in d) && (
+            (d.role == 'owner'  && gymDoc(d.gymId).ownerUid == uid) ||
+            (d.role == 'member' && (
+               exists(/databases/$(database)/documents/members/$(d.gymId + '_' + uid)) ||
+               ('joinCode' in d && gymDoc(d.gymId).gymCode != null && d.joinCode == gymDoc(d.gymId).gymCode))) ||
+            (d.role == 'trainer' && 'joinCode' in d && gymDoc(d.gymId).gymCode != null && d.joinCode == gymDoc(d.gymId).gymCode)
+          );
+    }
+
+    // ── Users ─────────────────────────────────────────────────────────────────
+    match /users/{uid} {
+      allow read:   if isUser(uid);
+      allow create: if isUser(uid) && !('subscription' in request.resource.data) &&
+                       validRoleBinding(uid, request.resource.data);
+      allow update: if (isUser(uid) &&
+                        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['subscription']) &&
+                        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'gymId']) ||
+                         validRoleBinding(uid, request.resource.data))) ||
+                       (isAuth() && 'gymId' in resource.data && isStaffOf(resource.data.gymId) &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastActiveAt', 'inactivity']));
+      allow delete: if false;
+
+      match /devices/{installationId} { allow read, write: if isUser(uid); }
+      match /notificationPreferences/{docId} { allow read, write: if isUser(uid); }
+      match /notifPrefs/{docId} { allow read, write: if isUser(uid); }
+    }
+
+    // ── Gyms ──────────────────────────────────────────────────────────────────
+    // NOTE (known risk, see audit report): any signed-in user can still read gym docs
+    // (needed today for join-by-code lookup). Planned fix: gymCodes/{code} lookup + server check-in.
     match /gyms/{gymId} {
       allow read:   if isAuth();
-      allow create: if isAuth();   // creator will be stored as ownerUid in doc
-      allow update: if isOwnerOf(gymId);
+      allow create: if isAuth() &&
+                       request.resource.data.ownerUid == request.auth.uid &&
+                       request.resource.data.plan == 'free' &&
+                       request.resource.data.gymCode == null &&
+                       !('qrToken' in request.resource.data);
+      allow update: if isOwnerOf(gymId) &&
+                       !request.resource.data.diff(resource.data).affectedKeys()
+                         .hasAny(['ownerUid', 'plan', 'gymCode', 'qrToken', 'createdAt']);
       allow delete: if false;
 
       match /store_products/{productId} {
-        allow read:   if isMemberOf(gymId) || isOwnerOf(gymId);
-        allow write:  if isOwnerOf(gymId);
+        allow read:  if isMemberOf(gymId) || isOwnerOf(gymId);
+        allow write: if isOwnerOf(gymId);
       }
-
       match /membership_plans/{planId} {
-        allow read:   if isMemberOf(gymId) || isOwnerOf(gymId);
-        allow write:  if isOwnerOf(gymId);
+        allow read:  if isMemberOf(gymId) || isOwnerOf(gymId);
+        allow write: if isOwnerOf(gymId);
       }
-
-      // Owner campaign records (created & read by owner, or server-managed)
       match /campaigns/{campaignId} {
         allow read:           if isOwnerOf(gymId);
         allow create, update: if isOwnerOf(gymId);
         allow delete:         if false;
       }
-
-      // Membership event alerts (e.g. status changes, suspensions)
       match /membershipEvents/{eventId} {
         allow read, write: if isOwnerOf(gymId);
       }
-    }
 
-    // ── Trainers ──────────────────────────────────────────────────────────────
-    match /gyms/{gymId}/trainers/{uid} {
-      allow read:   if isOwnerOf(gymId) || isUser(uid);
-      allow create: if isAuth() && isUser(uid); // Trainer applies
-      allow update: if isOwnerOf(gymId); // Owner approves
-      allow delete: if isOwnerOf(gymId);
-    }
+      // Trainer applications. Owner approves/rejects; trainers can never self-approve.
+      match /trainers/{uid} {
+        allow read:   if isOwnerOf(gymId) || isUser(uid);
+        allow create: if isUser(uid) && userGymId() == gymId && userRole() == 'trainer' &&
+                         request.resource.data.status == 'pending' &&
+                         request.resource.data.uid == uid;
+        allow update: if isOwnerOf(gymId);
+        allow delete: if isOwnerOf(gymId);
+      }
 
-    // ── Member Codes (for linking) ────────────────────────────────────────────
-    match /gyms/{gymId}/member_codes/{code} {
-      allow read:   if isTrainerOf(gymId) || isOwnerOf(gymId) || isMemberOf(gymId);
-      allow write:  if isMemberOf(gymId) || isOwnerOf(gymId);
-    }
-
-    // ── Member Score Protection Helper ───────────────────────────────────────
-    function hasProtectedScoreFields() {
-      return request.resource.data.diff(resource.data).affectedKeys().hasAny([
-        'engagementScore', 'engagementBreakdown', 'engagementUpdatedAt', 'engagementStatus', 'engagementStatusKey'
-      ]);
+      // Member linking codes: a member may register only the code derived from their own uid.
+      match /member_codes/{code} {
+        allow read:   if isStaffOf(gymId) || (isMemberOf(gymId) && resource.data.uid == request.auth.uid);
+        allow create: if isMemberOf(gymId) && code == request.auth.uid[0:6].upper() &&
+                         request.resource.data.uid == request.auth.uid;
+        allow update: if isOwnerOf(gymId) || (isMemberOf(gymId) && resource.data.uid == request.auth.uid &&
+                         request.resource.data.uid == request.auth.uid);
+        allow delete: if isOwnerOf(gymId);
+      }
     }
 
     // ── Members ───────────────────────────────────────────────────────────────
-    // Members can read their own doc; owners can read/write all members in their gym
-    // Trainers can only list their assigned members, or read unassigned members during linking
-    // Only Firebase Admin backend logic can write protected engagementScore / breakdown fields
+    function protectedScoreKeys() {
+      return ['engagementScore', 'engagementBreakdown', 'engagementUpdatedAt', 'engagementStatus', 'engagementStatusKey'];
+    }
+    function hasProtectedScoreFields() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny(protectedScoreKeys());
+    }
+    // Fields only gym staff may change on a member (commercial state / identity binding).
+    function staffOnlyMemberKeys() {
+      return ['uid', 'gymId', 'role', 'status', 'trainerUid', 'coachingNotes', 'workoutPlanText',
+              'membershipPlanId', 'membershipPlanName', 'membershipStartDate', 'membershipEndDate',
+              'membershipStatus', 'joinedAt', 'importedAt'];
+    }
+    function trainerMayTouch(d) {
+      // unassigned member or mine, and only coaching fields; may only assign to self
+      return (!('trainerUid' in d) || d.trainerUid == null || d.trainerUid == request.auth.uid);
+    }
+
     match /members/{docId} {
-      // docId is "{gymId}_{uid}"
-      allow get:    if isAuth() && (
-                      resource == null ||
-                      isUser(resource.data.uid) ||
-                      isOwnerOf(resource.data.gymId) ||
-                      (isTrainerOf(resource.data.gymId) && (
-                        resource.data.trainerUid == request.auth.uid ||
-                        !('trainerUid' in resource.data) ||
-                        resource.data.trainerUid == null
-                      ))
-                    );
-      allow list:   if isAuth() && (
-                      isUser(resource.data.uid) ||
-                      isOwnerOf(resource.data.gymId) ||
-                      (isTrainerOf(resource.data.gymId) && resource.data.trainerUid == request.auth.uid)
-                    );
-      allow create: if isAuth() && !request.resource.data.keys().hasAny([
-                      'engagementScore', 'engagementBreakdown', 'engagementUpdatedAt', 'engagementStatus', 'engagementStatusKey'
-                    ]);
+      allow get:  if isAuth() && (
+                    resource == null ||
+                    isUser(resource.data.uid) ||
+                    isOwnerOf(resource.data.gymId) ||
+                    (isActiveTrainerOf(resource.data.gymId) && trainerMayTouch(resource.data)));
+      allow list: if isAuth() && (
+                    isUser(resource.data.uid) ||
+                    isOwnerOf(resource.data.gymId) ||
+                    (isActiveTrainerOf(resource.data.gymId) && resource.data.trainerUid == request.auth.uid));
+      allow create: if isAuth() &&
+                    !request.resource.data.keys().hasAny(protectedScoreKeys()) &&
+                    docId == request.resource.data.gymId + '_' + request.resource.data.uid && (
+                      // self-join: bound to this gym via a validated users doc; no commercial fields
+                      (isUser(request.resource.data.uid) &&
+                       userGymId() == request.resource.data.gymId &&
+                       request.resource.data.status == 'active' &&
+                       !request.resource.data.keys().hasAny(['trainerUid', 'coachingNotes', 'workoutPlanText',
+                          'membershipPlanId', 'membershipPlanName', 'membershipStartDate', 'membershipEndDate',
+                          'membershipStatus', 'importedAt'])) ||
+                      // owner adds / imports members into their own gym
+                      isOwnerOf(request.resource.data.gymId));
       allow update: if isAuth() && !hasProtectedScoreFields() && (
-                      isUser(resource.data.uid) ||
-                      isOwnerOf(resource.data.gymId) ||
-                      (isTrainerOf(resource.data.gymId) && (
-                        resource.data.trainerUid == request.auth.uid ||
-                        !('trainerUid' in resource.data) ||
-                        resource.data.trainerUid == null
-                      ) && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                        'trainerUid', 'coachingNotes', 'workoutPlanText', 'lastActiveAt'
-                      ]))
-                    );
+                    isOwnerOf(resource.data.gymId) ||
+                    // member editing their own profile: never commercial/identity fields
+                    (isUser(resource.data.uid) &&
+                     !request.resource.data.diff(resource.data).affectedKeys().hasAny(staffOnlyMemberKeys())) ||
+                    // active trainer: coaching fields on own / unassigned members, may only assign self
+                    (isActiveTrainerOf(resource.data.gymId) && trainerMayTouch(resource.data) &&
+                     request.resource.data.diff(resource.data).affectedKeys()
+                       .hasOnly(['trainerUid', 'trainerAssignedAt', 'coachingNotes', 'workoutPlanText', 'lastActiveAt']) &&
+                     (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['trainerUid']) ||
+                      request.resource.data.trainerUid == request.auth.uid ||
+                      request.resource.data.trainerUid == null)));
       allow delete: if isOwnerOf(resource.data.gymId);
     }
 
     // ── Attendance ────────────────────────────────────────────────────────────
+    // One document per member per UTC day (id = uid_date) => duplicates and races are impossible,
+    // timestamps are server-assigned and the date can't be back-dated.
+    // NOTE: QR/GPS verification is still client-side (see audit report: needs a callable function).
     match /attendance/{gymId}/logs/{logId} {
-      allow read:   if isOwnerOf(gymId) || (isMemberOf(gymId) && isUser(resource.data.uid)) || isTrainerOf(gymId);
-      allow create: if (isMemberOf(gymId) && isUser(request.resource.data.uid)) ||
-                       isOwnerOf(gymId) ||
-                       isTrainerOf(gymId);
+      allow read:   if isStaffOf(gymId) || (isMemberOf(gymId) && resource.data.uid == request.auth.uid);
+      allow create: if request.resource.data.gymId == gymId &&
+                       request.resource.data.date == todayUtc() &&
+                       request.resource.data.checkedInAt == request.time &&
+                       logId == request.resource.data.uid + '_' + request.resource.data.date && (
+                         (isMemberOf(gymId) && isUser(request.resource.data.uid) &&
+                          request.resource.data.keys().hasOnly(['uid', 'gymId', 'date', 'checkedInAt'])) ||
+                         (isStaffOf(gymId) &&
+                          request.resource.data.keys().hasOnly(['uid', 'gymId', 'date', 'checkedInAt', 'name', 'manual', 'recordedBy'])));
       allow update: if false;
       allow delete: if false;
     }
 
-    // ── Activity Logs ─────────────────────────────────────────────────────────
-    // Strictly validated client events: only self-logging in user's own gym,
-    // narrow type/point constraints, deterministic ID format, and immutable log records.
+    // ── Activity Logs (engagement inputs) ─────────────────────────────────────
+    // Points are fixed per type, one event per type/day (progress: per week), server timestamp.
+    function activityPoints(t) { return {'workout': 10, 'diet': 5, 'progress': 8, 'checkin': 3}[t]; }
     match /activityLogs/{gymId}/events/{eventId} {
-      allow read:   if isOwnerOf(gymId) ||
-                       (isMemberOf(gymId) && isUser(resource.data.uid)) ||
-                       isTrainerOf(gymId);
-      allow create: if ((isMemberOf(gymId) && isUser(request.resource.data.uid)) ||
-                        isOwnerOf(gymId) ||
-                        isTrainerOf(gymId)) &&
+      allow read:   if isStaffOf(gymId) || (isMemberOf(gymId) && resource.data.uid == request.auth.uid);
+      allow create: if ((isMemberOf(gymId) && isUser(request.resource.data.uid)) || isStaffOf(gymId)) &&
+                       request.resource.data.keys().hasOnly(['uid', 'gymId', 'type', 'points', 'timestamp', 'dateKey']) &&
                        request.resource.data.gymId == gymId &&
                        request.resource.data.type in ['workout', 'diet', 'checkin', 'progress'] &&
-                       request.resource.data.points is number &&
-                       request.resource.data.points >= 1 && request.resource.data.points <= 10 &&
-                       request.resource.data.timestamp != null &&
-                       eventId.matches('^[a-zA-Z0-9_-]{5,100}$');
+                       request.resource.data.points == activityPoints(request.resource.data.type) &&
+                       request.resource.data.timestamp == request.time &&
+                       (request.resource.data.type == 'progress'
+                          ? eventId.matches('^progress_' + request.resource.data.uid + '_[0-9]{4}-W[0-9]{2}$')
+                          : eventId == request.resource.data.type + '_' + request.resource.data.uid + '_' + todayUtc());
       allow update: if false;
       allow delete: if false;
     }
 
-    // ── Chats (Disabled / Locked down) ───────────────────────────────────────
+    // ── Locked / server-only collections ──────────────────────────────────────
     match /chats/{chatId} {
       allow read, write: if false;
-      match /{allSubcollections=**} {
-        allow read, write: if false;
-      }
+      match /{allSubcollections=**} { allow read, write: if false; }
     }
-
-    // ── Notification Delivery History (server-written only, owner read-only) ──
     match /notifDelivery/{gymId}/logs/{logId} {
       allow read:  if isOwnerOf(gymId);
       allow write: if false;
     }
-
-    // ── Idempotency Keys (server-only) ────────────────────────────────────────
-    match /idempotency/{key} {
-      allow read, write: if false;
-    }
+    match /idempotency/{key}      { allow read, write: if false; }
+    match /notifIdempotency/{key} { allow read, write: if false; }
+    match /paymentOrders/{key}    { allow read, write: if false; }
   }
 }

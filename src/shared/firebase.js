@@ -37,6 +37,13 @@ export async function getFBAuth() {
   return _fbAuth;
 }
 
+export async function getAuthToken() {
+  const auth = await getFBAuth();
+  const u = auth.currentUser;
+  if (!u) return null;
+  return u.getIdToken();
+}
+
 // ─── Firestore ────────────────────────────────────────────────────────────────
 // Schema / Collections Reference:
 //
@@ -97,11 +104,7 @@ export async function updateUserDoc(uid, data) {
 }
 
 // ─── Subscription Helpers ─────────────────────────────────────────────────────
-export async function saveSubscription(uid, subData) {
-  const db = await getFBFirestore();
-  await db.doc(`users/${uid}`).set({ subscription: subData }, { merge: true });
-}
-
+// Note: subscription writes are strictly server-side (server.js via Admin SDK).
 export async function checkSubscription(uid) {
   try {
     const doc = await getUserDoc(uid);
@@ -168,7 +171,6 @@ export async function createMemberDoc(gymId, uid, data) {
   await db.doc(`members/${gymId}_${uid}`).set({
     uid, gymId, ...data,
     status: 'active',
-    engagementScore: 0,
     joinedAt: serverTimestamp(),
   });
 }
@@ -202,12 +204,19 @@ export async function trackActivity(uid, gymId, type) {
       : `${type}_${uid}_${dateKey}`;
 
     // Write activity event with deterministic ID to prevent button-mashing inflation
-    await db.collection(`activityLogs/${gymId}/events`).doc(eventId).set({
-      uid, gymId, type,
-      points: ACTIVITY_POINTS[type] || 1,
-      timestamp: ts,
-      dateKey: type === 'progress' ? weekKey : dateKey,
-    }, { merge: true });
+    try {
+      await db.collection(`activityLogs/${gymId}/events`).doc(eventId).set({
+        uid, gymId, type,
+        points: ACTIVITY_POINTS[type] || 1,
+        timestamp: ts,
+        dateKey: type === 'progress' ? weekKey : dateKey,
+      });
+    } catch (writeErr) {
+      // Already logged today/this week (update denied by immutable rules) — ignore quietly
+      if (writeErr?.code !== 'permission-denied' && writeErr?.code !== 'already-exists') {
+        throw writeErr;
+      }
+    }
 
     // Update lastActiveAt on user doc and reset inactivity notification state
     await db.doc(`users/${uid}`).update({
@@ -277,12 +286,20 @@ export async function checkIn(uid, gymId, qrToken = null) {
     }
 
     const today = new Date().toISOString().split('T')[0];
-    const existing = await db.collection(`attendance/${gymId}/logs`)
-      .where('uid', '==', uid).where('date', '==', today).get();
-    if (!existing.empty) return { alreadyCheckedIn: true };
-    await db.collection(`attendance/${gymId}/logs`).add({
-      uid, gymId, date: today, checkedInAt: serverTimestamp(),
-    });
+    const logRef = db.collection(`attendance/${gymId}/logs`).doc(`${uid}_${today}`);
+    const existing = await logRef.get();
+    if (existing.exists) return { alreadyCheckedIn: true };
+    try {
+      await logRef.set({
+        uid, gymId, date: today, checkedInAt: serverTimestamp(),
+      });
+    } catch (setErr) {
+      if (setErr?.code === 'permission-denied' || setErr?.code === 'already-exists') {
+        const recheck = await logRef.get().catch(() => null);
+        if (recheck?.exists) return { alreadyCheckedIn: true };
+      }
+      throw setErr;
+    }
     await trackActivity(uid, gymId, 'checkin');
     return { success: true };
   } catch (err) {
@@ -309,28 +326,34 @@ export async function recordManualCheckIn(uid, gymId, memberName = '', recordedB
     const db = await getFBFirestore();
     const today = new Date().toISOString().split('T')[0];
 
-    // 1. Check if already checked in today (prevent duplicate submissions)
-    const existing = await db.collection(`attendance/${gymId}/logs`)
-      .where('uid', '==', uid)
-      .where('date', '==', today)
-      .get();
+    // 1. Check if already checked in today (deterministic doc ID prevents duplicates & races)
+    const logRef = db.collection(`attendance/${gymId}/logs`).doc(`${uid}_${today}`);
+    const existing = await logRef.get();
 
-    if (!existing.empty) {
+    if (existing.exists) {
       return { alreadyCheckedIn: true, date: today };
     }
 
     const ts = serverTimestamp();
 
-    // 2. Add attendance log with complete metadata
-    const docRef = await db.collection(`attendance/${gymId}/logs`).add({
-      uid,
-      gymId,
-      name: memberName || '',
-      date: today,
-      checkedInAt: ts,
-      manual: true,
-      recordedBy: recordedByUid || 'staff',
-    });
+    // 2. Write attendance log with complete metadata
+    try {
+      await logRef.set({
+        uid,
+        gymId,
+        name: memberName || '',
+        date: today,
+        checkedInAt: ts,
+        manual: true,
+        recordedBy: recordedByUid || 'staff',
+      });
+    } catch (setErr) {
+      if (setErr?.code === 'permission-denied' || setErr?.code === 'already-exists') {
+        const recheck = await logRef.get().catch(() => null);
+        if (recheck?.exists) return { alreadyCheckedIn: true, date: today };
+      }
+      throw setErr;
+    }
 
     // 3. Update member's lastActiveAt in members/{gymId}_{uid}
     await db.doc(`members/${gymId}_${uid}`).set({
@@ -350,7 +373,7 @@ export async function recordManualCheckIn(uid, gymId, memberName = '', recordedB
     // 5. Track activity event for engagement scoring
     await trackActivity(uid, gymId, 'checkin');
 
-    return { success: true, logId: docRef.id, date: today };
+    return { success: true, logId: logRef.id, date: today };
   } catch (err) {
     console.error('[MSG] recordManualCheckIn error:', err);
     return { error: err.message || 'Failed to record manual check-in.' };
@@ -377,6 +400,13 @@ export function parseCSV(text) {
   return { headers, rows };
 }
 
+function sanitizeCsvCell(val, maxLen = 120) {
+  let s = typeof val === 'string' ? val.trim() : String(val ?? '').trim();
+  // Defuse CSV formula injection characters if later re-exported to Excel/Sheets
+  s = s.replace(/^[=+\-@\t\r]+/, '');
+  return s.slice(0, maxLen);
+}
+
 export async function importMembersFromCSV(gymId, mappedRows) {
   const db = await getFBFirestore();
   const ts = serverTimestamp();
@@ -388,10 +418,12 @@ export async function importMembersFromCSV(gymId, mappedRows) {
       const tempId = `imported_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const ref = db.doc(`members/${gymId}_${tempId}`);
       batch.set(ref, {
-        uid: tempId, gymId, name: name || 'Unknown',
-        email: email || '', phone: phone || '',
+        uid: tempId, gymId,
+        name: sanitizeCsvCell(name, 120) || 'Unknown',
+        email: sanitizeCsvCell(email, 120),
+        phone: sanitizeCsvCell(phone, 30),
         role: 'member', status: 'active',
-        engagementScore: 0, joinedAt: ts, importedAt: ts,
+        joinedAt: ts, importedAt: ts,
       });
     });
     await batch.commit();

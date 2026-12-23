@@ -25,6 +25,7 @@ export default function LoginScreen({ onLogin, darkMode }) {
   const [name, setName]       = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState('');
+  const [resetMsg, setResetMsg] = useState('');
   const [fbStatus, setFbStatus] = useState('ready'); // Bundled locally — ready immediately
 
   useEffect(() => {
@@ -115,6 +116,36 @@ export default function LoginScreen({ onLogin, darkMode }) {
         'auth/too-many-requests':   'Too many attempts — try again in a few minutes',
       };
       setError(msgs[e.code] || `Error: ${e.message}`);
+    }
+    setLoading(false);
+  };
+
+  const handleForgotPassword = async () => {
+    setError('');
+    setResetMsg('');
+    const targetEmail = email.trim();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/;
+    if (!emailRegex.test(targetEmail)) {
+      setError('Enter your email address above first, then tap Forgot password.');
+      return;
+    }
+    if (!checkRateLimit()) {
+      setError('Too many attempts. Try again in 15 minutes.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const auth = await getFBAuth();
+      await auth.sendPasswordResetEmail(targetEmail);
+      // Enumeration-safe confirmation
+      setResetMsg('If an account exists for that email, a password reset link has been sent.');
+    } catch (e) {
+      if (e?.code === 'auth/too-many-requests') {
+        setError('Too many attempts — try again in a few minutes.');
+      } else {
+        // Avoid disclosing whether an email is registered
+        setResetMsg('If an account exists for that email, a password reset link has been sent.');
+      }
     }
     setLoading(false);
   };
@@ -219,6 +250,28 @@ export default function LoginScreen({ onLogin, darkMode }) {
         {mode === 'signup' && inp(name, setName, 'text', 'Full name', 'name')}
         {inp(email, setEmail, 'email', 'Email address', 'off')}
         {inp(pass, setPass, 'password', '••••••••', 'new-password')}
+
+        {mode === 'login' && (
+          <div style={{ textAlign: 'right', marginTop: -4, marginBottom: 10 }}>
+            <button
+              type="button"
+              onClick={handleForgotPassword}
+              disabled={loading}
+              style={{
+                background: 'none', border: 'none', color: C.accent,
+                fontSize: 12, fontFamily: fn, fontWeight: 600, cursor: 'pointer', padding: '2px 0',
+              }}
+            >
+              Forgot password?
+            </button>
+          </div>
+        )}
+
+        {resetMsg && (
+          <div style={{ fontSize: 12, color: C.green, marginBottom: 12, padding: '9px 12px', background: C.green + '18', borderRadius: 10, lineHeight: 1.5 }} className="msg-anim-fadein">
+            {resetMsg}
+          </div>
+        )}
 
         {error && (
           <div style={{ fontSize: 12, color: C.red, marginBottom: 12, padding: '9px 12px', background: C.red + '18', borderRadius: 10, lineHeight: 1.5, display: 'flex', alignItems: 'center', gap: 6 }} className="msg-anim-fadein">

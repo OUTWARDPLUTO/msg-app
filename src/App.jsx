@@ -440,9 +440,15 @@ export default function MSG() {
                 // Subscription check for gym owner
                 if (resolvedRole === 'owner') {
                   const subData = userDoc.subscription;
-                  if (subData && subData.status === 'expired') {
-                    setGymSubscriptionExpired(true);
-                  }
+                  const isExpired = Boolean(
+                    subData && (
+                      subData.status === 'expired' ||
+                      (typeof subData.expiresAt === 'number' && subData.expiresAt < Date.now())
+                    )
+                  );
+                  setGymSubscriptionExpired(isExpired);
+                } else {
+                  setGymSubscriptionExpired(false);
                 }
               }
             } catch (gymErr) {
@@ -648,6 +654,23 @@ export default function MSG() {
     localStorage.removeItem('msg_profile_details');
     localStorage.removeItem('msg_profile_photo');
     localStorage.removeItem('msg_pending_route');
+    localStorage.removeItem('msg_diet_goal');
+    localStorage.removeItem('msg_meal_log');
+    localStorage.removeItem('msg_week_plan');
+    localStorage.removeItem('msg_progress');
+    localStorage.removeItem('msg_owner_tutorial_done');
+    localStorage.removeItem('msg_tutorial_done');
+    try {
+      const toClear = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('msg_water_') || k.startsWith('msg_workout_'))) {
+          toClear.push(k);
+        }
+      }
+      toClear.forEach(k => localStorage.removeItem(k));
+    } catch {}
+    setGymSubscriptionExpired(false);
     clearNotifSessionContext();
     profileResolvingRef.current = false;
     lastResolvedUidRef.current = null;
@@ -851,8 +874,8 @@ export default function MSG() {
     />
   );
 
-  // 5. Subscription check
-  if (gymSubscriptionExpired) return (
+  // 5. Subscription check (hard lock for non-owners; owners get an in-dashboard renewal banner)
+  if (gymSubscriptionExpired && role !== 'owner') return (
     <div style={{ background: C.bg, height: '100dvh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '0 24px', textAlign: 'center' }}>
       <div style={{ marginBottom: 16 }}><AnimatedLock size={56} color={C.accent} /></div>
       <div style={{ fontFamily: fn, fontSize: 24, fontWeight: 800, color: C.text, marginBottom: 12 }}>Gym Subscription Inactive</div>
@@ -878,6 +901,7 @@ export default function MSG() {
           onLogout={handleLogout}
           darkMode={darkMode}
           onToggleTheme={toggleTheme}
+          subscriptionExpired={gymSubscriptionExpired}
         />
       </ErrorBoundary>
     );

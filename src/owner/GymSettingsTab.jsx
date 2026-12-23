@@ -8,7 +8,7 @@ import {
   CheckIcon,
 } from '../components/visuals/index.js';
 import { Card, Lbl, SettingsToggle, Spinner } from '../shared/primitives.jsx';
-import { getFBFirestore, checkSubscription } from '../shared/firebase.js';
+import { getFBFirestore, checkSubscription, getAuthToken } from '../shared/firebase.js';
 
 export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   const [name, setName]     = useState(gymName || '');
@@ -65,47 +65,83 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   };
 
   const handleActivate = async () => {
-    if (!subPlan || !ownerUid) return;
+    if (!subPlan || !ownerUid || loading) return;
     setLoading(true);
     setPaymentError('');
 
     try {
-      // Simulate Payment Gateway and API success directly
-      // In a real app this would go to the backend. Since this is mocked:
-      const db = await getFBFirestore();
-      
-      // Calculate expiration date
-      const now = Date.now();
-      let expiresAt = null;
-      if (subPlan === 'trial') expiresAt = now + 7 * 24 * 60 * 60 * 1000;
-      else if (subPlan === 'monthly') expiresAt = now + 30 * 24 * 60 * 60 * 1000;
-      else if (subPlan === 'yearly') expiresAt = now + 365 * 24 * 60 * 60 * 1000;
-      
-      // 1. Update user subscription (which is checked by checkSubscription in firebase.js)
-      await db.doc(`users/${ownerUid}`).set({
-        subscription: {
-          plan: subPlan,
-          status: 'active',
-          expiresAt: expiresAt,
-          updatedAt: new Date()
-        }
-      }, { merge: true });
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in again before completing payment.');
 
-      // 2. Update gym plan (which is checked by OwnerDashboard.jsx isPremium)
-      await db.doc(`gyms/${gymId}`).update({
-        plan: subPlan
+      const isLoaded = await loadRazorpaySDK();
+      if (!isLoaded) throw new Error('Could not load payment gateway. Check your connection.');
+
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+
+      // 1. Create order securely on backend
+      const res = await fetch(`${API_URL}/api/create-order`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ plan: subPlan, gymId }),
       });
-      
-      // Reload settings to clear the lock
-      await loadSettings();
-      
-      // Dispatch an event so other tabs immediately hide their premium popups
-      window.dispatchEvent(new CustomEvent('msg_subscription_updated'));
-      
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to create payment order.');
+
+      // 2. Open Razorpay Checkout
+      const options = {
+        key: import.meta.env.VITE_RAZORPAY_KEY_ID || '',
+        amount: data.amount,
+        currency: 'INR',
+        name: 'MSG Gym Platform',
+        description: `${subPlan === 'yearly' ? 'Yearly' : subPlan === 'trial' ? '7-Day Trial' : 'Monthly'} Subscription`,
+        order_id: data.orderId,
+        handler: async (response) => {
+          setLoading(true);
+          try {
+            const freshToken = await getAuthToken();
+            const verifyRes = await fetch(`${API_URL}/api/verify-payment`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${freshToken || token}`,
+              },
+              body: JSON.stringify({
+                razorpay_order_id: response.razorpay_order_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+              }),
+            });
+            const verifyData = await verifyRes.json().catch(() => ({}));
+            if (!verifyRes.ok) throw new Error(verifyData.error || 'Payment verification failed.');
+
+            await loadSettings();
+            window.dispatchEvent(new CustomEvent('msg_subscription_updated'));
+          } catch (verifyErr) {
+            console.error('[MSG] Verification error:', verifyErr);
+            setPaymentError(verifyErr?.message || 'Payment verification failed. Contact support with your payment ID.');
+          } finally {
+            setLoading(false);
+          }
+        },
+        modal: {
+          ondismiss: () => setLoading(false),
+        },
+        theme: { color: '#E5FF00' },
+      };
+
+      const rzp = new window.Razorpay(options);
+      rzp.on('payment.failed', (response) => {
+        console.error('[MSG] Payment failed:', response.error);
+        setPaymentError('Payment failed: ' + (response.error?.description || 'Please try again.'));
+        setLoading(false);
+      });
+      rzp.open();
     } catch (e) {
-      console.error(e);
-      setPaymentError(e.message || "An error occurred during payment.");
-    } finally {
+      console.error('[MSG] Subscription activation error:', e);
+      setPaymentError(e?.message || 'Payment could not be started. Please try again.');
       setLoading(false);
     }
   };

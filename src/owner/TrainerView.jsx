@@ -26,7 +26,7 @@ import {
   RefreshIcon,
 } from '../components/visuals/index.js';
 import { Card, Lbl, Spinner, UserAvatar, Skeleton } from '../shared/primitives.jsx';
-import { getFBFirestore } from '../shared/firebase.js';
+import { getFBFirestore, serverTimestamp } from '../shared/firebase.js';
 import { getStatusFromScore } from '../shared/engagementScore.js';
 import MemberDetailSheet from './MemberDetailSheet.jsx';
 
@@ -35,6 +35,7 @@ export default function TrainerView({ gymId, user, onLogout }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
+  const [trainerStatus, setTrainerStatus] = useState('loading'); // 'loading' | 'active' | 'pending' | 'rejected' | 'revoked'
 
   // Navigation tab: 'dashboard' | 'members'
   const [tab, setTab] = useState('dashboard');
@@ -84,9 +85,38 @@ export default function TrainerView({ gymId, user, onLogout }) {
     };
   }, []);
 
+  // ── Real-time listener for trainer approval status ──────────────────────────
+  useEffect(() => {
+    if (!gymId || !user?.uid) return;
+    let unsub = null;
+    getFBFirestore().then(db => {
+      unsub = db.doc(`gyms/${gymId}/trainers/${user.uid}`).onSnapshot(
+        snap => {
+          if (!snap.exists) {
+            setTrainerStatus('pending');
+            setLoading(false);
+            return;
+          }
+          const st = snap.data()?.status || 'pending';
+          setTrainerStatus(st);
+          if (st !== 'active') setLoading(false);
+        },
+        err => {
+          console.warn('[MSG] Trainer status fetch error:', err);
+          setTrainerStatus('pending');
+          setLoading(false);
+        }
+      );
+    }).catch(() => {
+      setTrainerStatus('pending');
+      setLoading(false);
+    });
+    return () => { if (unsub) unsub(); };
+  }, [gymId, user?.uid]);
+
   // ── Real-time listener for assigned members ─────────────────────────────────
   const fetchAssignedMembers = () => {
-    if (!gymId || !user?.uid) return;
+    if (!gymId || !user?.uid || trainerStatus !== 'active') return;
     setLoading(true);
     setError(null);
 
@@ -117,9 +147,10 @@ export default function TrainerView({ gymId, user, onLogout }) {
   };
 
   useEffect(() => {
+    if (trainerStatus !== 'active') return;
     const unsub = fetchAssignedMembers();
     return () => unsub && unsub();
-  }, [gymId, user?.uid]);
+  }, [gymId, user?.uid, trainerStatus]);
 
   // ── Handle linking a member by 6-char code ──────────────────────────────────
   const handleLinkMember = async () => {
@@ -145,7 +176,7 @@ export default function TrainerView({ gymId, user, onLogout }) {
       // Assign this trainer to the member
       await db.doc(`members/${gymId}_${memberUid}`).update({
         trainerUid: user.uid,
-        trainerAssignedAt: new Date(),
+        trainerAssignedAt: serverTimestamp(),
       });
 
       setLinkCode('');
@@ -237,6 +268,50 @@ export default function TrainerView({ gymId, user, onLogout }) {
 
     return list;
   }, [members, memberFilter, searchQuery]);
+
+  if (trainerStatus === 'loading') {
+    return (
+      <div style={{
+        background: C.bg, color: C.text, fontFamily: fn,
+        display: 'flex', flexDirection: 'column', height: '100dvh',
+        width: '100%', maxWidth: 430, margin: '0 auto', alignItems: 'center', justifyContent: 'center', padding: 24,
+      }}>
+        <Spinner size={28} color={C.accent} />
+        <div style={{ fontSize: 13, color: C.sub, marginTop: 12 }}>Checking coach access...</div>
+      </div>
+    );
+  }
+
+  if (trainerStatus === 'pending' || trainerStatus === 'rejected' || trainerStatus === 'revoked') {
+    const isPending = trainerStatus === 'pending';
+    return (
+      <div className="msg-motion-page" style={{
+        background: C.bg, color: C.text, fontFamily: fn,
+        display: 'flex', flexDirection: 'column', height: '100dvh',
+        width: '100%', maxWidth: 430, margin: '0 auto', alignItems: 'center', justifyContent: 'center',
+        padding: '32px 24px', textAlign: 'center', boxSizing: 'border-box',
+      }}>
+        <div style={{ marginBottom: 16 }}>
+          <AnimatedWarning size={52} color={isPending ? C.orange : C.red} />
+        </div>
+        <div style={{ fontFamily: fb, fontSize: 22, fontWeight: 800, color: C.text, marginBottom: 8 }}>
+          {isPending ? 'Approval Pending' : trainerStatus === 'revoked' ? 'Access Revoked' : 'Request Declined'}
+        </div>
+        <div style={{ fontSize: 13.5, color: C.sub, lineHeight: 1.6, maxWidth: 300, marginBottom: 28 }}>
+          {isPending
+            ? 'Your trainer application has been sent. Ask the gym owner to approve you from Gym Trainers before you can access the coaching roster.'
+            : 'You do not currently have active trainer access for this gym. Contact the gym owner if you believe this is a mistake.'}
+        </div>
+        <button onClick={onLogout} className="msg-press" style={{
+          background: C.s2, border: `1px solid ${C.border}`, borderRadius: 12,
+          padding: '13px 28px', color: C.text, fontFamily: fb, fontWeight: 700, fontSize: 14,
+          cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 8,
+        }}>
+          <LogoutIcon size={15} color={C.text} /> Sign Out
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div style={{

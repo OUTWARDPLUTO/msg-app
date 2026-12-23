@@ -118,11 +118,10 @@ async function getPrefs(uid, role) {
 }
 
 /**
- * Check if a timestamp is within quiet hours.
+ * Check if a timestamp is within quiet hours (exact IST = UTC+5:30).
  */
 function isQuietHour(quietStart, quietEnd) {
-  const h = new Date().getUTCHours() + 5; // IST offset (+5:30 → use 5 for simplicity)
-  const hIST = h % 24;
+  const hIST = new Date(Date.now() + 330 * 60 * 1000).getUTCHours();
   if (quietStart < quietEnd) return hIST >= quietStart && hIST < quietEnd;
   return hIST >= quietStart || hIST < quietEnd;
 }
@@ -156,6 +155,7 @@ async function logDelivery({ gymId, uid, type, title, body, campaignId = null })
       title,
       body,
       campaignId,
+      sentDate: new Date().toISOString().slice(0, 10),
       sentAt: FieldValue.serverTimestamp(),
     });
   } catch {}
@@ -229,10 +229,10 @@ exports.scheduledInactivity = onSchedule(
         // Check inactivity state
         const inactivity = userData.inactivity || {};
         const lastNotifiedAt = inactivity.lastNotifiedAt?.toDate?.() || null;
-        const notifCount = inactivity.notifCountThisMonth || 0;
-        const monthAgo = new Date(now - 30 * DAY_MS);
+        const monthExpired = !lastNotifiedAt || (now - lastNotifiedAt.getTime()) >= 30 * DAY_MS;
+        const notifCount = monthExpired ? 0 : (inactivity.notifCountThisMonth || 0);
 
-        // Frequency cap: max 3 per 30 days
+        // Frequency cap: max 3 per rolling 30 days
         if (notifCount >= 3) continue;
 
         // No notification if active within 48 hours
@@ -275,10 +275,10 @@ exports.scheduledInactivity = onSchedule(
         });
 
         if (sent > 0) {
-          // Update inactivity tracking in user doc
+          // Update inactivity tracking in user doc (reset counter after 30 days)
           await db.doc(`users/${uid}`).update({
             'inactivity.lastNotifiedAt': FieldValue.serverTimestamp(),
-            'inactivity.notifCountThisMonth': FieldValue.increment(1),
+            'inactivity.notifCountThisMonth': monthExpired ? 1 : FieldValue.increment(1),
             'inactivity.lastMessage': title,
           });
           await logDelivery({ gymId, uid, type: 'inactivity', title, body });
@@ -314,8 +314,8 @@ exports.scheduledOwnerDigest = onSchedule(
         const prefs = await getPrefs(ownerUid, 'owner');
         if (prefs.inactivityDigest === 'off') continue;
         if (prefs.inactivityDigest === 'weekly') {
-          // Only run on Mondays
-          if (new Date().getDay() !== 1) continue;
+          // Only run on Mondays (IST)
+          if (new Date(Date.now() + 330 * 60 * 1000).getUTCDay() !== 1) continue;
         }
         if (isQuietHour(prefs.quietHourStart ?? 23, prefs.quietHourEnd ?? 7)) continue;
 
@@ -361,20 +361,110 @@ exports.scheduledOwnerDigest = onSchedule(
 // ─── 5. Send Campaign (HTTPS Callable) ───────────────────────────────────────
 // Owner-initiated custom push campaigns. Server validates ownership.
 
+const ALLOWED_CAMPAIGN_ROUTES = new Set(['home', 'workout', 'progress', 'diet', 'membership']);
+const ALLOWED_AUDIENCE_TYPES = new Set(['all', 'inactive', 'selected', 'plan']);
+
+async function executeCampaignDispatch({ gymId, campaignId, audience, title, body, route, callerUid = 'scheduler' }) {
+  const safeRoute = ALLOWED_CAMPAIGN_ROUTES.has(route) ? route : 'home';
+  const today = new Date().toISOString().slice(0, 10);
+
+  let memberDocs = [];
+  const membersSnap = await db.collection('members')
+    .where('gymId', '==', gymId)
+    .where('status', '==', 'active')
+    .get();
+  const allActive = membersSnap.docs.filter(d => !d.data().uid?.startsWith('imported_'));
+
+  if (audience.type === 'all') {
+    memberDocs = allActive;
+  } else if (audience.type === 'inactive') {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const thresholdDays = Number(audience.inactiveDays) || 7;
+    const cutoff = new Date(Date.now() - thresholdDays * DAY_MS);
+    memberDocs = allActive.filter(d => {
+      const la = d.data().lastActiveAt?.toDate?.() || new Date(0);
+      return la < cutoff;
+    });
+  } else if (audience.type === 'selected') {
+    const selectedUids = new Set(Array.isArray(audience.uids) ? audience.uids : []);
+    memberDocs = allActive.filter(d => selectedUids.has(d.data().uid));
+  } else if (audience.type === 'plan') {
+    memberDocs = allActive.filter(d => d.data().membershipPlanId === audience.planId);
+  }
+
+  const campaignRef = db.collection(`gyms/${gymId}/campaigns`).doc(campaignId);
+  await campaignRef.set({
+    campaignId, gymId, audience, title, body, route: safeRoute,
+    status: 'sending',
+    sentDate: today,
+    targetCount: memberDocs.length,
+    createdBy: callerUid,
+    sentAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+
+  let successCount = 0;
+  let skipCount = 0;
+
+  for (const doc of memberDocs) {
+    const { uid: memberUid } = doc.data();
+    if (!memberUid) continue;
+
+    const prefs = await getPrefs(memberUid, 'member');
+    if (prefs.promotional === false) { skipCount++; continue; }
+    if (isQuietHour(prefs.quietHourStart ?? 22, prefs.quietHourEnd ?? 7)) { skipCount++; continue; }
+
+    const sent = await sendToUser({
+      uid: memberUid,
+      title,
+      body,
+      data: { route: safeRoute, campaignId, type: 'campaign' },
+    });
+
+    if (sent > 0) {
+      successCount++;
+      await logDelivery({ gymId, uid: memberUid, type: 'campaign', title, body, campaignId });
+    }
+  }
+
+  await campaignRef.update({
+    status: 'sent',
+    successCount,
+    skipCount,
+    completedAt: FieldValue.serverTimestamp(),
+  });
+
+  return { status: 'sent', successCount, skipCount, total: memberDocs.length };
+}
+
 exports.sendCampaign = onCall(
   { enforceAppCheck: false }, // enable AppCheck in production for extra security
   async (request) => {
     const callerUid = request.auth?.uid;
     if (!callerUid) throw new HttpsError('unauthenticated', 'Not authenticated');
 
-    const { gymId, audience, title, body, route = 'home', scheduleAt = null, campaignId } = request.data;
+    const { gymId, audience, title, body, route = 'home', scheduleAt = null, campaignId } = request.data || {};
 
-    if (!gymId || !title || !body) {
-      throw new HttpsError('invalid-argument', 'gymId, title and body are required');
+    if (!gymId || typeof gymId !== 'string') {
+      throw new HttpsError('invalid-argument', 'Valid gymId is required');
     }
-    if (!campaignId) {
+    if (typeof title !== 'string' || title.trim().length < 1 || title.trim().length > 120) {
+      throw new HttpsError('invalid-argument', 'Title must be 1 to 120 characters');
+    }
+    if (typeof body !== 'string' || body.trim().length < 1 || body.trim().length > 500) {
+      throw new HttpsError('invalid-argument', 'Body must be 1 to 500 characters');
+    }
+    if (!audience || typeof audience !== 'object' || !ALLOWED_AUDIENCE_TYPES.has(audience.type)) {
+      throw new HttpsError('invalid-argument', 'Invalid audience type');
+    }
+    if (!ALLOWED_CAMPAIGN_ROUTES.has(route)) {
+      throw new HttpsError('invalid-argument', 'Invalid route destination');
+    }
+    if (!campaignId || typeof campaignId !== 'string') {
       throw new HttpsError('invalid-argument', 'campaignId is required for idempotency');
     }
+
+    const cleanTitle = title.trim();
+    const cleanBody = body.trim();
 
     // ── Authorization: verify caller is owner of this gym ───────────────────
     const gymSnap = await db.doc(`gyms/${gymId}`).get();
@@ -385,8 +475,7 @@ exports.sendCampaign = onCall(
 
     // ── Campaign frequency limit: max 3 campaigns per gym per day ───────────
     const today = new Date().toISOString().slice(0, 10);
-    const campaignCountSnap = await db.collection(`notifDelivery/${gymId}/logs`)
-      .where('type', '==', 'campaign')
+    const campaignCountSnap = await db.collection(`gyms/${gymId}/campaigns`)
       .where('sentDate', '==', today)
       .get();
     if (campaignCountSnap.size >= 3) {
@@ -400,88 +489,59 @@ exports.sendCampaign = onCall(
 
     // ── Scheduled send support ───────────────────────────────────────────────
     if (scheduleAt && new Date(scheduleAt) > new Date()) {
-      // Persist as a pending campaign; a separate scheduler would pick it up.
-      // For now, write to a queue and return.
       await db.collection(`gyms/${gymId}/campaigns`).doc(campaignId).set({
-        campaignId, gymId, audience, title, body, route,
-        scheduleAt, status: 'scheduled',
+        campaignId, gymId, audience, title: cleanTitle, body: cleanBody, route,
+        scheduleAt: new Date(scheduleAt).toISOString(),
+        status: 'scheduled',
+        sentDate: today,
         createdBy: callerUid,
         createdAt: FieldValue.serverTimestamp(),
       });
       return { status: 'scheduled', campaignId };
     }
 
-    // ── Build audience list ──────────────────────────────────────────────────
-    let memberDocs = [];
-    const membersSnap = await db.collection('members')
-      .where('gymId', '==', gymId)
-      .where('status', '==', 'active')
-      .get();
-    const allActive = membersSnap.docs.filter(d => !d.data().uid?.startsWith('imported_'));
-
-    if (audience.type === 'all') {
-      memberDocs = allActive;
-    } else if (audience.type === 'inactive') {
-      const DAY_MS = 24 * 60 * 60 * 1000;
-      const thresholdDays = audience.inactiveDays || 7;
-      const cutoff = new Date(Date.now() - thresholdDays * DAY_MS);
-      memberDocs = allActive.filter(d => {
-        const la = d.data().lastActiveAt?.toDate?.() || new Date(0);
-        return la < cutoff;
-      });
-    } else if (audience.type === 'selected') {
-      const selectedUids = new Set(audience.uids || []);
-      memberDocs = allActive.filter(d => selectedUids.has(d.data().uid));
-    } else if (audience.type === 'plan') {
-      memberDocs = allActive.filter(d => d.data().membershipPlanId === audience.planId);
-    }
-
-    // ── Write campaign audit record ──────────────────────────────────────────
-    const campaignRef = db.collection(`gyms/${gymId}/campaigns`).doc(campaignId);
-    await campaignRef.set({
-      campaignId, gymId, audience, title, body, route,
-      status: 'sending',
-      targetCount: memberDocs.length,
-      createdBy: callerUid,
-      createdAt: FieldValue.serverTimestamp(),
-      sentAt: FieldValue.serverTimestamp(),
+    return executeCampaignDispatch({
+      gymId,
+      campaignId,
+      audience,
+      title: cleanTitle,
+      body: cleanBody,
+      route,
+      callerUid,
     });
+  }
+);
 
-    // ── Send to each member, respecting their opt-out pref ──────────────────
-    let successCount = 0;
-    let skipCount = 0;
-
-    for (const doc of memberDocs) {
-      const { uid: memberUid } = doc.data();
-      if (!memberUid) continue;
-
-      // Respect member opt-out for promotional messages
-      const prefs = await getPrefs(memberUid, 'member');
-      if (prefs.promotional === false) { skipCount++; continue; }
-      if (isQuietHour(prefs.quietHourStart ?? 22, prefs.quietHourEnd ?? 7)) { skipCount++; continue; }
-
-      const sent = await sendToUser({
-        uid: memberUid,
-        title,
-        body,
-        data: { route: route || 'home', campaignId, type: 'campaign' },
-      });
-
-      if (sent > 0) {
-        successCount++;
-        await logDelivery({ gymId, uid: memberUid, type: 'campaign', title, body, campaignId });
+exports.scheduledCampaignDispatcher = onSchedule(
+  { schedule: '*/15 * * * *', timeZone: 'Asia/Kolkata', retryCount: 1 },
+  async () => {
+    const nowIso = new Date().toISOString();
+    const gymsSnap = await db.collection('gyms').get();
+    for (const gymDoc of gymsSnap.docs) {
+      const gymId = gymDoc.id;
+      try {
+        const dueSnap = await db.collection(`gyms/${gymId}/campaigns`)
+          .where('status', '==', 'scheduled')
+          .get();
+        for (const cDoc of dueSnap.docs) {
+          const c = cDoc.data();
+          if (!c.scheduleAt || c.scheduleAt > nowIso) continue;
+          const fresh = await claimIdempotencyKey(`sched_dispatch_${cDoc.id}`, 30 * 24 * 60 * 60 * 1000);
+          if (!fresh) continue;
+          await executeCampaignDispatch({
+            gymId,
+            campaignId: cDoc.id,
+            audience: c.audience || { type: 'all' },
+            title: c.title,
+            body: c.body,
+            route: c.route || 'home',
+            callerUid: c.createdBy || 'scheduler',
+          });
+        }
+      } catch (err) {
+        console.warn(`[MSG] scheduledCampaignDispatcher failed for gym ${gymId}:`, err.message);
       }
     }
-
-    // Update campaign record with results
-    await campaignRef.update({
-      status: 'sent',
-      successCount,
-      skipCount,
-      completedAt: FieldValue.serverTimestamp(),
-    });
-
-    return { status: 'sent', successCount, skipCount, total: memberDocs.length };
   }
 );
 
@@ -572,8 +632,8 @@ async function recomputeMemberEngagement(gymId, memberUid) {
   const gymData = gymSnap?.exists ? gymSnap.data() : {};
   const gymSettings = gymData.settings || {};
 
-  // Gym uses attendance if QR or GPS check-in is enabled (or settings not explicitly disabled)
-  const gymUsesAttendance = gymSettings.useQr !== false && gymSettings.useGps !== false;
+  // Default gyms use tap/manual check-in even when QR/GPS aren't enabled
+  const gymUsesAttendance = gymSettings.disableAttendance !== true;
   const weeklyWorkoutTarget = userData.weeklyWorkoutTarget || memberData.weeklyWorkoutTarget || 3;
   const lastActiveAt = userData.lastActiveAt || memberData.lastActiveAt || null;
 

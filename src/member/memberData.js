@@ -50,12 +50,21 @@ export const DEF_LOGS = [
 ];
 
 // ─── AI API (Secure Proxy) ───────────────────────────────────────────────────
+import { getAuthToken } from '../shared/firebase.js';
+
 export const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
 export async function callClaude(sys, userMsg) {
+  const token = await getAuthToken();
+  if (!token) {
+    throw new Error('Please sign in to use AI features.');
+  }
   const r = await fetch(`${API_URL}/api/ai/chat`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${token}`,
+    },
     body: JSON.stringify({
       model: 'meta-llama/llama-3.3-70b-instruct:free',
       max_tokens: 2500,

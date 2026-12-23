@@ -237,7 +237,7 @@ function PremiumPopup({ onClose, onUpgrade }) {
 }
 
 // ─── Owner Dashboard ──────────────────────────────────────────────────────────
-export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMode, onToggleTheme }) {
+export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMode, onToggleTheme, subscriptionExpired = false }) {
   const { t } = useTranslation();
   const isDark = !C.isLight;
 
@@ -432,6 +432,36 @@ export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMod
             </>
           )}
         </div>
+
+        {/* Expired subscription renewal banner (non-dismissible until renewed) */}
+        {subscriptionExpired && !isPremium && moreScreen !== 'settings' && (
+          <div style={{
+            background: C.red + '18',
+            border: `1px solid ${C.red}44`,
+            borderRadius: 12,
+            padding: '10px 12px',
+            marginBottom: 12,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}>
+            <div style={{ fontSize: 12, fontFamily: fb, fontWeight: 600, color: C.red, lineHeight: 1.35 }}>
+              Your gym subscription has expired.
+            </div>
+            <button
+              onClick={() => handleMoreNavigate('settings')}
+              className="msg-press"
+              style={{
+                background: C.red, border: 'none', borderRadius: 8,
+                padding: '6px 10px', color: '#fff', fontFamily: fb,
+                fontWeight: 700, fontSize: 11, cursor: 'pointer', flexShrink: 0,
+              }}
+            >
+              Renew Now
+            </button>
+          </div>
+        )}
 
         {/* Greeting Row — Dashboard only */}
         {!moreScreen && tab === 'dashboard' && (

@@ -58,6 +58,17 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
   const [checkingIn, setCheckingIn] = useState(false);
   const [checkInMsg, setCheckInMsg] = useState(null);
 
+  // Edit Member State (controlled inputs — avoids direct DOM queries)
+  const [editName, setEditName] = useState(member?.name || '');
+  const [editStatus, setEditStatus] = useState(member?.status || 'active');
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState('');
+
+  useEffect(() => {
+    setEditName(memberDetail?.name || '');
+    setEditStatus(memberDetail?.status === 'inactive' ? 'inactive' : 'active');
+  }, [memberDetail?.name, memberDetail?.status]);
+
   useEffect(() => {
     if (member?.uid && gymId) {
       getTodayCheckIn(member.uid, gymId).then(v => setCheckedInToday(v)).catch(() => {});
@@ -224,12 +235,25 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
   const statusColor = statusText === 'Active' ? C.green : C.sub;
 
   const handleUpdateMember = async (updates) => {
+    const cleanName = typeof updates.name === 'string' ? updates.name.trim().slice(0, 120) : '';
+    const cleanStatus = updates.status === 'inactive' ? 'inactive' : 'active';
+    if (!cleanName) {
+      setEditError('Member name cannot be empty.');
+      return;
+    }
+    setEditSaving(true);
+    setEditError('');
     try {
-      await getFBFirestore().doc(`members/${gymId}_${member.uid}`).update(updates);
-      setMemberDetail(prev => ({ ...prev, ...updates }));
+      const db = await getFBFirestore();
+      const payload = { name: cleanName, status: cleanStatus };
+      await db.doc(`members/${gymId}_${member.uid}`).update(payload);
+      setMemberDetail(prev => ({ ...prev, ...payload }));
       setActiveModal(null);
     } catch (e) {
       console.warn("Failed to update member", e);
+      setEditError(e?.message || 'Failed to update member. Please try again.');
+    } finally {
+      setEditSaving(false);
     }
   };
 
@@ -241,28 +265,43 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
 
   if (activeModal === 'edit') {
     return (
-      <div style={{ position: 'fixed', inset: 0, zIndex: 10000, background: C.bg, display: 'flex', flexDirection: 'column', padding: 20 }}>
+      <div className="msg-apple-sheet" style={{ position: 'fixed', inset: 0, zIndex: 10000, background: C.bg, display: 'flex', flexDirection: 'column', padding: 20, paddingTop: 'calc(env(safe-area-inset-top, 0px) + 20px)' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 24 }}>
           <div style={{ fontSize: 20, fontFamily: fb, fontWeight: 700, color: C.text }}>Edit Member</div>
-          <button onClick={() => setActiveModal(null)} style={{ background: 'none', border: 'none', color: C.text, cursor: 'pointer', display: 'flex', alignItems: 'center' }}><CloseIcon size={18} color={C.text} /></button>
+          <button onClick={() => { setEditError(''); setActiveModal(null); }} style={{ background: 'none', border: 'none', color: C.text, cursor: 'pointer', display: 'flex', alignItems: 'center' }}><CloseIcon size={18} color={C.text} /></button>
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div>
             <div style={{ fontSize: 12, fontFamily: fn, color: C.sub, marginBottom: 8 }}>Name</div>
-            <input defaultValue={memberDetail?.name} id="edit-name" style={{ width: '100%', background: C.s1, border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 16px', color: C.text, fontFamily: fn, fontSize: 14, outline: 'none', boxSizing: 'border-box' }} />
+            <input
+              value={editName}
+              maxLength={120}
+              onChange={e => { setEditName(e.target.value); setEditError(''); }}
+              style={{ width: '100%', background: C.s1, border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 16px', color: C.text, fontFamily: fn, fontSize: 14, outline: 'none', boxSizing: 'border-box' }}
+            />
           </div>
           <div>
             <div style={{ fontSize: 12, fontFamily: fn, color: C.sub, marginBottom: 8 }}>Status</div>
-            <select defaultValue={memberDetail?.status || 'active'} id="edit-status" style={{ width: '100%', background: C.s1, border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 16px', color: C.text, fontFamily: fn, fontSize: 14, outline: 'none', boxSizing: 'border-box' }}>
+            <select
+              value={editStatus}
+              onChange={e => setEditStatus(e.target.value)}
+              style={{ width: '100%', background: C.s1, border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 16px', color: C.text, fontFamily: fn, fontSize: 14, outline: 'none', boxSizing: 'border-box' }}
+            >
               <option value="active">Active</option>
               <option value="inactive">Inactive</option>
             </select>
           </div>
-          <button onClick={() => handleUpdateMember({
-            name: document.getElementById('edit-name').value,
-            status: document.getElementById('edit-status').value
-          })} style={{ background: C.accent, color: C.text, border: 'none', borderRadius: 12, padding: '14px', fontFamily: fb, fontSize: 15, fontWeight: 700, cursor: 'pointer', marginTop: 12 }}>
-            Save Changes
+          {editError && (
+            <div style={{ fontSize: 12, color: C.red, background: C.red + '18', borderRadius: 10, padding: '10px 12px', fontFamily: fn }}>
+              {editError}
+            </div>
+          )}
+          <button
+            disabled={editSaving}
+            onClick={() => handleUpdateMember({ name: editName, status: editStatus })}
+            style={{ background: C.accent, color: '#111', border: 'none', borderRadius: 12, padding: '14px', fontFamily: fb, fontSize: 15, fontWeight: 700, cursor: editSaving ? 'wait' : 'pointer', opacity: editSaving ? 0.7 : 1, marginTop: 12 }}
+          >
+            {editSaving ? 'Saving...' : 'Save Changes'}
           </button>
         </div>
       </div>

@@ -16,13 +16,43 @@ export default function CSVImport({ gymId, onBack }) {
   const [errors, setErrors]   = useState([]);
   const [imported, setImported] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [uploadError, setUploadError] = useState('');
+  const [importError, setImportError] = useState('');
+
+  const MAX_CSV_BYTES = 2 * 1024 * 1024; // 2 MB
+  const MAX_CSV_ROWS = 2000;
 
   function handleFile(e) {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (!file) return;
+    setUploadError('');
+    setImportError('');
+    const validExt = /\.csv$/i.test(file.name || '');
+    const validMime = !file.type || ['text/csv', 'text/plain', 'application/vnd.ms-excel'].includes(file.type);
+    if (!validExt && !validMime) {
+      setUploadError('Please upload a valid .csv file.');
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
+    if (file.size > MAX_CSV_BYTES) {
+      setUploadError('CSV file is too large (max 2 MB).');
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
     const reader = new FileReader();
+    reader.onerror = () => {
+      setUploadError('Could not read the selected file.');
+    };
     reader.onload = ev => {
       const { headers, rows } = parseCSV(ev.target.result);
+      if (!headers.length || !rows.length) {
+        setUploadError('No data rows found. Make sure row 1 contains headers and row 2+ contain members.');
+        return;
+      }
+      if (rows.length > MAX_CSV_ROWS) {
+        setUploadError(`Too many rows (${rows.length}). Please import at most ${MAX_CSV_ROWS} members per file.`);
+        return;
+      }
       setHeaders(headers);
       setRows(rows);
       // Auto-detect mapping
@@ -59,6 +89,8 @@ export default function CSVImport({ gymId, onBack }) {
   }
 
   async function doImport() {
+    if (step === 'importing') return;
+    setImportError('');
     setStep('importing');
     const errorRows = new Set(errors.map(e => e.row - 2));
     const validRows = rows
@@ -68,15 +100,22 @@ export default function CSVImport({ gymId, onBack }) {
         email: mapping.email ? row[mapping.email]?.trim() : '',
         phone: mapping.phone ? row[mapping.phone]?.trim() : '',
       }));
-    await importMembersFromCSV(gymId, validRows);
-    setImported(validRows.length);
-    setStep('done');
+    try {
+      await importMembersFromCSV(gymId, validRows);
+      setImported(validRows.length);
+      setStep('done');
+    } catch (err) {
+      console.error('[MSG] CSV import failed:', err);
+      setImportError(err?.message || 'Import failed. Please check your permissions and connection.');
+      setStep('validate');
+    }
   }
 
   function reset() {
     setStep('upload'); setHeaders([]); setRows([]);
     setMapping({ name: '', email: '', phone: '' });
     setErrors([]); setImported(0);
+    setUploadError(''); setImportError('');
     if (fileRef.current) fileRef.current.value = '';
   }
 
@@ -113,6 +152,11 @@ export default function CSVImport({ gymId, onBack }) {
               ref={fileRef} type="file" accept=".csv,text/csv"
               onChange={handleFile} style={{ display: 'none' }}
             />
+            {uploadError && (
+              <div style={{ marginBottom: 16, padding: '12px 14px', background: C.red + '15', border: `1px solid ${C.red}33`, borderRadius: 12, fontSize: 13, color: C.red, fontFamily: fn }}>
+                {uploadError}
+              </div>
+            )}
             
             <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '20px' }}>
               <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 16 }}>Format Requirements</div>
@@ -223,6 +267,11 @@ export default function CSVImport({ gymId, onBack }) {
               </div>
             )}
 
+            {importError && (
+              <div style={{ marginBottom: 16, padding: '12px 14px', background: C.red + '15', border: `1px solid ${C.red}33`, borderRadius: 12, fontSize: 13, color: C.red, fontFamily: fn }}>
+                {importError}
+              </div>
+            )}
             <div style={{ display: 'flex', gap: 12 }}>
               <button onClick={() => setStep('map')} style={{ flex: 1, padding: '16px', background: C.s1, border: `1px solid ${C.border}`, borderRadius: 14, color: C.text, fontFamily: fb, fontWeight: 600, fontSize: 14, cursor: 'pointer' }}>Back</button>
               <button onClick={doImport} disabled={rows.length === errors.length} style={{

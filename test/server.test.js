@@ -1,0 +1,455 @@
+// Automated security & reliability regression suite for server.js
+// Run with: node --test test/server.test.js (also part of npm run test:unit)
+'use strict';
+
+const { test, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { createApp, PLANS } = require('../server.js');
+
+const KEY_SECRET = 'test_rzp_key_secret_123456';
+const WEBHOOK_SECRET = 'test_rzp_webhook_secret_654321';
+const OR_KEY = 'test_openrouter_key';
+const GYM_ID = 'gymAbc1234567890'; // matches /^[A-Za-z0-9]{10,40}$/
+const OWNER_UID = 'owner_alice';
+const OTHER_UID = 'attacker_mallory';
+
+function sign(secret, payload) {
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+}
+
+function makeFakeDb(initialDocs = {}) {
+  const store = new Map();
+  for (const [k, v] of Object.entries(initialDocs)) {
+    store.set(k, structuredClone(v));
+  }
+
+  const getPath = (path) => {
+    const val = store.get(path);
+    return {
+      exists: val !== undefined,
+      id: path.split('/').pop(),
+      data: () => (val === undefined ? undefined : structuredClone(val)),
+    };
+  };
+
+  const applyMerge = (target, patch) => {
+    const out = structuredClone(target || {});
+    for (const [k, v] of Object.entries(patch)) {
+      if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object') {
+        out[k] = applyMerge(out[k], v);
+      } else {
+        out[k] = structuredClone(v);
+      }
+    }
+    return out;
+  };
+
+  const docRef = (path) => ({
+    path,
+    async get() { return getPath(path); },
+    async set(data, opts) {
+      if (opts?.merge) {
+        store.set(path, applyMerge(store.get(path), data));
+      } else {
+        store.set(path, structuredClone(data));
+      }
+    },
+    async update(patch) {
+      if (!store.has(path)) throw new Error(`Doc not found: ${path}`);
+      store.set(path, applyMerge(store.get(path), patch));
+    },
+  });
+
+  const db = {
+    _store: store,
+    doc: docRef,
+    collection(name) {
+      const filters = [];
+      let max = Infinity;
+      const q = {
+        where(field, op, value) {
+          filters.push({ field, op, value });
+          return q;
+        },
+        limit(n) {
+          max = n;
+          return q;
+        },
+        async get() {
+          const prefix = name + '/';
+          const docs = [];
+          for (const [k, v] of store.entries()) {
+            if (!k.startsWith(prefix)) continue;
+            if (k.slice(prefix.length).includes('/')) continue;
+            const match = filters.every(f => f.op === '==' && v[f.field] === f.value);
+            if (match) {
+              docs.push({ id: k.slice(prefix.length), data: () => structuredClone(v) });
+              if (docs.length >= max) break;
+            }
+          }
+          return { empty: docs.length === 0, docs };
+        },
+      };
+      return q;
+    },
+    async runTransaction(fn) {
+      const staged = [];
+      const txn = {
+        async get(ref) { return getPath(ref.path); },
+        set(ref, data, opts) { staged.push(() => ref.set(data, opts)); },
+        update(ref, patch) { staged.push(() => ref.update(patch)); },
+      };
+      const result = await fn(txn);
+      for (const op of staged) await op();
+      return result;
+    },
+  };
+
+  return db;
+}
+
+async function withServer(opts, fn) {
+  const app = createApp(opts);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    await fn(baseUrl);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+let db;
+let orderCounter;
+let lastOrderOpts;
+let nowMs;
+
+beforeEach(() => {
+  nowMs = 1_700_000_000_000;
+  orderCounter = 0;
+  lastOrderOpts = null;
+  db = makeFakeDb({
+    [`gyms/${GYM_ID}`]: { name: 'Alpha Gym', ownerUid: OWNER_UID, plan: 'free', gymCode: null },
+    [`users/${OWNER_UID}`]: { uid: OWNER_UID, role: 'owner', gymId: GYM_ID },
+    [`users/${OTHER_UID}`]: { uid: OTHER_UID, role: 'member' },
+  });
+});
+
+const defaultDeps = (overrides = {}) => ({
+  db,
+  verifyIdToken: async (tok) => {
+    if (tok === 'owner-token') return { uid: OWNER_UID };
+    if (tok === 'other-token') return { uid: OTHER_UID };
+    throw new Error('Invalid token');
+  },
+  razorpay: {
+    orders: {
+      async create(opts) {
+        lastOrderOpts = opts;
+        orderCounter += 1;
+        return { id: `order_test_${orderCounter}`, amount: opts.amount };
+      },
+    },
+  },
+  env: {
+    RAZORPAY_KEY_ID: 'rzp_test_id',
+    RAZORPAY_KEY_SECRET: KEY_SECRET,
+    RAZORPAY_WEBHOOK_SECRET: WEBHOOK_SECRET,
+    OR_KEY,
+  },
+  now: () => nowMs,
+  fetchFn: async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ choices: [{ message: { content: '{"ok":true}' } }] }),
+    text: async () => '',
+  }),
+  ...overrides,
+});
+
+test('server pricing matches UI plan pricing', () => {
+  assert.equal(PLANS.trial.amount, 24900);
+  assert.equal(PLANS.monthly.amount, 99900);
+  assert.equal(PLANS.yearly.amount, 799900);
+});
+
+test('unauthenticated requests to protected endpoints return 401', async () => {
+  await withServer(defaultDeps(), async (base) => {
+    for (const path of ['/api/create-order', '/api/verify-payment', '/api/ai/chat']) {
+      const r = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(r.status, 401, `${path} should reject missing Bearer token`);
+    }
+    const badTok = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer forged' },
+      body: JSON.stringify({ plan: 'monthly', gymId: GYM_ID }),
+    });
+    assert.equal(badTok.status, 401);
+  });
+});
+
+test('/api/create-order validates ownership, plan, gymId, and ignores client amount', async () => {
+  await withServer(defaultDeps(), async (base) => {
+    // Non-owner rejected
+    const rNonOwner = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' },
+      body: JSON.stringify({ plan: 'monthly', gymId: GYM_ID }),
+    });
+    assert.equal(rNonOwner.status, 403);
+
+    // Invalid plan rejected
+    const rBadPlan = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ plan: 'enterprise_free', gymId: GYM_ID }),
+    });
+    assert.equal(rBadPlan.status, 400);
+
+    // Invalid gymId rejected
+    const rBadGym = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ plan: 'monthly', gymId: '../bad' }),
+    });
+    assert.equal(rBadGym.status, 400);
+
+    // Valid order ignores client-supplied amount
+    const rOk = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ plan: 'yearly', gymId: GYM_ID, amount: 100 }),
+    });
+    assert.equal(rOk.status, 200);
+    const body = await rOk.json();
+    assert.equal(body.amount, PLANS.yearly.amount);
+    assert.equal(lastOrderOpts.amount, PLANS.yearly.amount);
+    const saved = (await db.doc(`paymentOrders/${body.orderId}`).get()).data();
+    assert.equal(saved.uid, OWNER_UID);
+    assert.equal(saved.plan, 'yearly');
+    assert.equal(saved.status, 'created');
+  });
+});
+
+test('/api/verify-payment rejects bad HMAC, wrong owner, ignores forged plan, and is idempotent on replay', async () => {
+  await withServer(defaultDeps(), async (base) => {
+    // Owner creates a trial order
+    const rCreate = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ plan: 'trial', gymId: GYM_ID }),
+    });
+    const { orderId } = await rCreate.json();
+    const paymentId = 'pay_test_1';
+    const goodSig = sign(KEY_SECRET, `${orderId}|${paymentId}`);
+
+    // Invalid HMAC rejected
+    const rBadSig = await fetch(`${base}/api/verify-payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: 'deadbeef' }),
+    });
+    assert.equal(rBadSig.status, 400);
+
+    // Another user cannot redeem owner's order
+    const rWrongOwner = await fetch(`${base}/api/verify-payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' },
+      body: JSON.stringify({ razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: goodSig }),
+    });
+    assert.equal(rWrongOwner.status, 403);
+
+    // Valid redeem with forged plan='yearly' in body STILL activates only 'trial'
+    const rOk = await fetch(`${base}/api/verify-payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: goodSig,
+        plan: 'yearly',
+      }),
+    });
+    assert.equal(rOk.status, 200);
+    const d1 = await rOk.json();
+    assert.equal(d1.success, true);
+    assert.equal(d1.alreadyProcessed, false);
+    assert.match(d1.gymCode, /^[A-Z0-9]{6}$/);
+
+    const userAfter = (await db.doc(`users/${OWNER_UID}`).get()).data();
+    assert.equal(userAfter.subscription.plan, 'trial');
+    const firstExpiry = userAfter.subscription.expiresAt;
+    assert.equal(firstExpiry, nowMs + 7 * 86400000);
+
+    // Replay returns alreadyProcessed without extending expiry or rotating gymCode
+    nowMs += 3 * 86400000;
+    const rReplay = await fetch(`${base}/api/verify-payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: goodSig }),
+    });
+    assert.equal(rReplay.status, 200);
+    const d2 = await rReplay.json();
+    assert.equal(d2.alreadyProcessed, true);
+    assert.equal(d2.gymCode, d1.gymCode);
+    const userReplay = (await db.doc(`users/${OWNER_UID}`).get()).data();
+    assert.equal(userReplay.subscription.expiresAt, firstExpiry);
+  });
+});
+
+test('renewal stacks expiry from existing active expiry and preserves gymCode', async () => {
+  const existingExpiry = nowMs + 10 * 86400000;
+  await db.doc(`gyms/${GYM_ID}`).update({ gymCode: 'KEEPME', plan: 'monthly', qrToken: 'join_KEEPME_1' });
+  await db.doc(`users/${OWNER_UID}`).set({ subscription: { status: 'active', plan: 'monthly', expiresAt: existingExpiry } }, { merge: true });
+
+  await withServer(defaultDeps(), async (base) => {
+    const rCreate = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ plan: 'monthly', gymId: GYM_ID }),
+    });
+    const { orderId } = await rCreate.json();
+    const paymentId = 'pay_renew_1';
+    const rVerify = await fetch(`${base}/api/verify-payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: sign(KEY_SECRET, `${orderId}|${paymentId}`),
+      }),
+    });
+    assert.equal(rVerify.status, 200);
+    const d = await rVerify.json();
+    assert.equal(d.gymCode, 'KEEPME');
+    const userAfter = (await db.doc(`users/${OWNER_UID}`).get()).data();
+    assert.equal(userAfter.subscription.expiresAt, existingExpiry + 30 * 86400000);
+  });
+});
+
+test('/api/razorpay-webhook verifies signature and fulfills payment.captured idempotently', async () => {
+  await withServer(defaultDeps(), async (base) => {
+    const rCreate = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ plan: 'monthly', gymId: GYM_ID }),
+    });
+    const { orderId } = await rCreate.json();
+
+    const payload = JSON.stringify({
+      event: 'payment.captured',
+      payload: { payment: { entity: { id: 'pay_wh_1', order_id: orderId } } },
+    });
+
+    const rBad = await fetch(`${base}/api/razorpay-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': 'bad0' },
+      body: payload,
+    });
+    assert.equal(rBad.status, 400);
+
+    const sig = sign(WEBHOOK_SECRET, payload);
+    const rOk = await fetch(`${base}/api/razorpay-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': sig },
+      body: payload,
+    });
+    assert.equal(rOk.status, 200);
+
+    const userAfter = (await db.doc(`users/${OWNER_UID}`).get()).data();
+    assert.equal(userAfter.subscription.status, 'active');
+    assert.equal(userAfter.subscription.plan, 'monthly');
+    const firstExpiry = userAfter.subscription.expiresAt;
+
+    // Duplicate webhook delivery must be a no-op
+    nowMs += 5 * 86400000;
+    const rDup = await fetch(`${base}/api/razorpay-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': sig },
+      body: payload,
+    });
+    assert.equal(rDup.status, 200);
+    const userDup = (await db.doc(`users/${OWNER_UID}`).get()).data();
+    assert.equal(userDup.subscription.expiresAt, firstExpiry);
+  });
+});
+
+test('/api/ai/chat pins model, validates length, caps max_tokens, and rate limits', async () => {
+  let capturedBody = null;
+  const fetchFn = async (_, init) => {
+    capturedBody = JSON.parse(init.body);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ choices: [{ message: { content: '{}' } }] }),
+      text: async () => '',
+    };
+  };
+
+  await withServer(defaultDeps({ fetchFn }), async (base) => {
+    const authHeaders = { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' };
+
+    // Disallowed model
+    const rBadModel = await fetch(`${base}/api/ai/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ model: 'openai/gpt-4o', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(rBadModel.status, 400);
+
+    // Oversized message
+    const rHuge = await fetch(`${base}/api/ai/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        model: 'meta-llama/llama-3.3-70b-instruct:free',
+        messages: [{ role: 'user', content: 'x'.repeat(8001) }],
+      }),
+    });
+    assert.equal(rHuge.status, 400);
+
+    // The 2 invalid requests above already consumed 2 slots of the 6/min quota (intended: stops malformed spam).
+    // Next 4 valid requests succeed (cap max_tokens to 2500), and the remaining 3 hit 429.
+    let statuses = [];
+    for (let i = 0; i < 7; i++) {
+      const r = await fetch(`${base}/api/ai/chat`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          model: 'meta-llama/llama-3.3-70b-instruct:free',
+          max_tokens: 999999,
+          messages: [{ role: 'user', content: 'hello' }],
+        }),
+      });
+      statuses.push(r.status);
+    }
+    assert.equal(capturedBody.max_tokens, 2500);
+    assert.deepEqual(statuses, [200, 200, 200, 200, 429, 429, 429]);
+  });
+});
+
+test('missing server secrets fail closed with 503', async () => {
+  await withServer(defaultDeps({ db: null, verifyIdToken: null, razorpay: null, env: {} }), async (base) => {
+    const rOrder = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rOrder.status, 503);
+
+    const rWh = await fetch(`${base}/api/razorpay-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(rWh.status, 503);
+  });
+});

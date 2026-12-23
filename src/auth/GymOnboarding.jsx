@@ -3,7 +3,7 @@ import { C, fn, fb } from '../shared/theme.js';
 import { Spinner, Skeleton } from '../shared/primitives.jsx';
 import {
   getGymByCode, createGym, createMemberDoc,
-  setUserDoc, serverTimestamp, saveSubscription, getFBFirestore,
+  setUserDoc, serverTimestamp, getFBFirestore, getAuthToken,
 } from '../shared/firebase.js';
 import msgLogoExact from '../assets/msg_logo_exact.svg';
 import msgLogoWhite from '../assets/msg_logo_white.svg';
@@ -138,29 +138,27 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
       }
 
       if (overrideRole === 'trainer') {
-        // Trainer application
+        // Trainer application: bind user doc first (validates joinCode in rules), then create pending trainer doc
         const db = await getFBFirestore();
-        await Promise.all([
-          setUserDoc(user.uid, {
-            uid: user.uid, name: user.name || '', email: user.email || '',
-            role: 'trainer', gymId: gym.id,
-            joinedAt: serverTimestamp(), lastActiveAt: serverTimestamp(),
-          }),
-          db.doc(`gyms/${gym.id}/trainers/${user.uid}`).set({
-            uid: user.uid, name: user.name || '', email: user.email || '',
-            status: 'pending', appliedAt: serverTimestamp()
-          }),
-        ]);
+        await setUserDoc(user.uid, {
+          uid: user.uid, name: user.name || '', email: user.email || '',
+          role: 'trainer', gymId: gym.id, joinCode: code,
+          joinedAt: serverTimestamp(), lastActiveAt: serverTimestamp(),
+        });
+        await db.doc(`gyms/${gym.id}/trainers/${user.uid}`).set({
+          uid: user.uid, name: user.name || '', email: user.email || '',
+          status: 'pending', appliedAt: serverTimestamp()
+        });
         onGymJoined(gym.id, 'trainer', gym.name);
       } else {
-        // Member join
+        // Member join: bind user doc first (validates joinCode in rules), then dependent member records
         const db = await getFBFirestore();
+        await setUserDoc(user.uid, {
+          uid: user.uid, name: user.name || '', email: user.email || '',
+          role: 'member', gymId: gym.id, joinCode: code,
+          joinedAt: serverTimestamp(), lastActiveAt: serverTimestamp(),
+        });
         await Promise.all([
-          setUserDoc(user.uid, {
-            uid: user.uid, name: user.name || '', email: user.email || '',
-            role: 'member', gymId: gym.id,
-            joinedAt: serverTimestamp(), lastActiveAt: serverTimestamp(),
-          }),
           createMemberDoc(gym.id, user.uid, {
             name: user.name || '', email: user.email || '', phone: '', role: 'member',
           }),
@@ -317,45 +315,52 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
     setError('');
 
     try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in again before completing payment.');
+
       const isLoaded = await loadRazorpaySDK();
       if (!isLoaded) throw new Error("Could not load payment gateway. Check your connection.");
 
       const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
-      // 1. Ask backend to create a secure order
+      // 1. Ask backend to create a secure order (authenticated via Firebase ID token)
       const res = await fetch(`${API_URL}/api/create-order`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plan: subPlan, gymId: createdGym.id, uid: user.uid })
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ plan: subPlan, gymId: createdGym.id })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Failed to create order");
 
       // 2. Open Razorpay Checkout widget
       const options = {
-        key: import.meta.env.VITE_RAZORPAY_KEY_ID || 'rzp_test_placeholder', // Public key
+        key: import.meta.env.VITE_RAZORPAY_KEY_ID || '',
         amount: data.amount,
         currency: "INR",
         name: "MSG Gym Platform",
-        description: `${subPlan === 'yearly' ? 'Yearly' : 'Monthly'} Subscription`,
+        description: `${subPlan === 'yearly' ? 'Yearly' : subPlan === 'trial' ? '7-Day Trial' : 'Monthly'} Subscription`,
         order_id: data.orderId,
         handler: async function (response) {
-          // 3. Send signature to backend for verification
+          // 3. Send signature to backend for verification (server derives uid & plan from paymentOrders)
           setScreen('loading');
           try {
+            const freshToken = await getAuthToken();
             const verifyRes = await fetch(`${API_URL}/api/verify-payment`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${freshToken || token}`,
+              },
               body: JSON.stringify({
                 razorpay_order_id: response.razorpay_order_id,
                 razorpay_payment_id: response.razorpay_payment_id,
                 razorpay_signature: response.razorpay_signature,
-                uid: user.uid,
-                plan: subPlan,
-                gymId: createdGym.id
               })
             });
-            const verifyData = await verifyRes.json();
+            const verifyData = await verifyRes.json().catch(() => ({}));
             if (!verifyRes.ok) throw new Error(verifyData.error || "Verification failed");
             
             // Payment successful and verified!
@@ -363,7 +368,7 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
             setScreen('success');
           } catch (e) {
             console.error("Verification Error:", e);
-            setError("Payment verification failed. Please contact support.");
+            setError(e?.message || "Payment verification failed. Please contact support with your payment ID.");
             setScreen('subscription');
           }
         },
@@ -373,59 +378,29 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
         },
         theme: {
           color: "#E5FF00" // C.accent
+        },
+        modal: {
+          ondismiss: function () {
+            setScreen('subscription');
+          }
         }
       };
 
       const rzp = new window.Razorpay(options);
       rzp.on('payment.failed', function (response){
         console.error("Payment Failed", response.error);
-        setError("Payment failed: " + response.error.description);
+        setError("Payment failed: " + (response.error?.description || 'Please try again.'));
         setScreen('subscription');
       });
       
-      // We must close the loading screen because Razorpay opens an overlay
+      // Close loading screen so Razorpay overlay is visible
       setScreen('subscription'); 
       rzp.open();
       
     } catch (e) {
-      console.warn("Secure Razorpay flow failed, attempting local/mock simulation fallback:", e);
-      // Fallback for development/offline mode
-      try {
-        const db = await getFBFirestore();
-        const now = Date.now();
-        let expiresAt = now;
-        if (subPlan === 'trial') expiresAt = now + 7 * 86400000;
-        else if (subPlan === 'monthly') expiresAt = now + 30 * 86400000;
-        else if (subPlan === 'yearly') expiresAt = now + 365 * 86400000;
-        
-        await db.collection("users").doc(user.uid).set({
-          subscription: {
-            status: 'active',
-            plan: subPlan,
-            activatedAt: now,
-            expiresAt: expiresAt,
-            earlyAdopter: true
-          }
-        }, { merge: true });
-
-        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-        const newGymCode = Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-
-        if (createdGym?.id) {
-          await db.collection("gyms").doc(createdGym.id).update({
-            gymCode: newGymCode,
-            plan: subPlan,
-            qrToken: `join_${newGymCode}_${Date.now()}`
-          });
-        }
-        
-        setCreatedGym(prev => ({ ...prev, gymCode: newGymCode }));
-        setScreen('success');
-      } catch (fbErr) {
-        console.error("Simulation fallback also failed:", fbErr);
-        setError(`Payment failed: ${e.message || 'Server offline'}. Simulated activation also failed: ${fbErr.message}`);
-        setScreen('subscription');
-      }
+      console.error("Payment initiation failed:", e);
+      setError(e?.message || 'Payment could not be started. Please check your connection and try again.');
+      setScreen('subscription');
     }
   };
 
