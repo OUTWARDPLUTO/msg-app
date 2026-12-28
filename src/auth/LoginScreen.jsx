@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { C, fn, fb } from '../shared/theme.js';
 import { getFBAuth, setUserDoc, serverTimestamp } from '../shared/firebase.js';
 import { SocialLogin } from '@capgo/capacitor-social-login';
@@ -29,13 +30,35 @@ export default function LoginScreen({ onLogin, darkMode }) {
   const [fbStatus, setFbStatus] = useState('ready'); // Bundled locally — ready immediately
 
   useEffect(() => {
-    // Pre-initialize SocialLogin in background so clicking Google sign-in is instant
-    try {
-      SocialLogin.initialize(getSocialLoginConfig()).catch(e => {
-        console.warn('[MSG] SocialLogin init error:', e);
-      });
-    } catch {}
-  }, []);
+    // Pre-initialize Firebase Auth (so web Google popup runs in the synchronous click gesture)
+    // and handle any signInWithRedirect result on web.
+    getFBAuth().then(async (auth) => {
+      if (!Capacitor.isNativePlatform()) {
+        try {
+          const res = await auth.getRedirectResult();
+          if (res?.user) {
+            onLogin({
+              uid: res.user.uid,
+              name: res.user.displayName || res.user.email?.split('@')[0] || '',
+              email: res.user.email || '',
+              photo: res.user.photoURL || null,
+            });
+          }
+        } catch (err) {
+          console.warn('[MSG] Redirect sign-in error:', err);
+        }
+      }
+    }).catch(() => {});
+
+    // Pre-initialize native SocialLogin only on iOS/Android
+    if (Capacitor.isNativePlatform()) {
+      try {
+        SocialLogin.initialize(getSocialLoginConfig()).catch(e => {
+          console.warn('[MSG] SocialLogin init error:', e);
+        });
+      } catch {}
+    }
+  }, []); // eslint-disable-line
 
   // Android back button: return to login if on signup tab
   useEffect(() => {
@@ -155,33 +178,64 @@ export default function LoginScreen({ onLogin, darkMode }) {
     if (!checkRateLimit()) { setError('Too many attempts. Try again in 15 minutes.'); return; }
     setLoading(true); setError('');
     try {
-      await SocialLogin.initialize(getSocialLoginConfig()).catch(() => {});
-      const res = await SocialLogin.login({
-        provider: 'google',
-        options: {
-          scopes: ['email', 'profile'],
-        },
-      });
-      const idToken = res?.result?.idToken || res?.result?.accessToken?.token;
-      if (!idToken) throw new Error('Google sign-in did not return an ID token.');
-      const auth = await getFBAuth();
-      const credential = window.firebase.auth.GoogleAuthProvider.credential(idToken);
-      const cred = await auth.signInWithCredential(credential);
-      onLogin({
-        uid: cred.user.uid,
-        name: cred.user.displayName || res?.result?.profile?.name || '',
-        email: cred.user.email || res?.result?.profile?.email || '',
-        photo: cred.user.photoURL || res?.result?.profile?.imageUrl || null,
-      });
+      if (!Capacitor.isNativePlatform()) {
+        // On Web, use Firebase's Google popup synchronously inside the click gesture
+        // (avoids browser popup-blocker errors caused by awaiting SocialLogin.initialize first).
+        const fbGlobal = window.firebase;
+        const auth = (fbGlobal?.apps?.length) ? fbGlobal.auth() : await getFBAuth();
+        const provider = new fbGlobal.auth.GoogleAuthProvider();
+        provider.addScope('email');
+        provider.addScope('profile');
+        try {
+          const cred = await auth.signInWithPopup(provider);
+          onLogin({
+            uid: cred.user.uid,
+            name: cred.user.displayName || '',
+            email: cred.user.email || '',
+            photo: cred.user.photoURL || null,
+          });
+        } catch (popupErr) {
+          if (popupErr?.code === 'auth/popup-blocked') {
+            await auth.signInWithRedirect(provider);
+            return;
+          }
+          throw popupErr;
+        }
+      } else {
+        // Native iOS / Android: keep @capgo/capacitor-social-login flow
+        await SocialLogin.initialize(getSocialLoginConfig()).catch(() => {});
+        const res = await SocialLogin.login({
+          provider: 'google',
+          options: {
+            scopes: ['email', 'profile'],
+          },
+        });
+        const idToken = res?.result?.idToken || res?.result?.accessToken?.token;
+        if (!idToken) throw new Error('Google sign-in did not return an ID token.');
+        const auth = await getFBAuth();
+        const credential = window.firebase.auth.GoogleAuthProvider.credential(idToken);
+        const cred = await auth.signInWithCredential(credential);
+        onLogin({
+          uid: cred.user.uid,
+          name: cred.user.displayName || res?.result?.profile?.name || '',
+          email: cred.user.email || res?.result?.profile?.email || '',
+          photo: cred.user.photoURL || res?.result?.profile?.imageUrl || null,
+        });
+      }
     } catch (e) {
       const cancelled = e?.code === 'USER_CANCELLED'
         || e?.code === 'auth/popup-closed-by-user'
+        || e?.code === 'auth/cancelled-popup-request'
         || e?.message === 'The user canceled the sign-in flow.'
         || e?.message === 'The user canceled the Google sign-in flow.'
         || (e?.message && /cancel/i.test(e.message));
       if (!cancelled) {
         console.error('[MSG] Google sign-in error:', e);
-        setError(e.message || 'Google sign-in failed. Please try again.');
+        if (e?.code === 'auth/unauthorized-domain') {
+          setError('This domain is not authorized in Firebase Auth. Add it under Authentication → Settings → Authorized domains.');
+        } else {
+          setError(e.message || 'Google sign-in failed. Please try again.');
+        }
       }
     }
     setLoading(false);
