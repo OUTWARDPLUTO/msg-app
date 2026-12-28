@@ -74,6 +74,7 @@ import TrainerView      from './owner/TrainerView.jsx';
 
 // ── Member App (static — no lazy-load/dynamic fetch issues in Capacitor)
 import MemberApp from './MemberApp.jsx';
+import WalkInJoinPage from './public/WalkInJoinPage.jsx';
 import { Spinner, Skeleton } from './shared/primitives.jsx';
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -821,6 +822,14 @@ export default function MSG() {
       </div>
     </div>
   );
+
+  // 0. Public counter QR walk-in registration route (/join/:gymCode) — no login required
+  const walkInMatch = typeof window !== 'undefined'
+    ? window.location.pathname.match(/^\/join\/([A-Za-z0-9]{4,12})\/?$/)
+    : null;
+  if (walkInMatch) {
+    return <WalkInJoinPage code={walkInMatch[1].toUpperCase()} />;
+  }
 
   // 1. Loading / verifying profile
   if (authStatus === 'initializing' || authStatus === 'resolving_profile') {

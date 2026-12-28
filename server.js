@@ -142,11 +142,60 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
         const pay = evt.payload?.payment?.entity;
         const orderId = pay?.order_id || evt.payload?.order?.entity?.id;
         if (orderId && pay?.id) await fulfillOrder({ orderId, paymentId: pay.id, expectedUid: null });
+      } else if (evt.event === 'payment_link.paid') {
+        const pl = evt.payload?.payment_link?.entity;
+        const notes = pl?.notes || {};
+        if (pl?.id && notes.kind === 'member_renewal' && notes.gymId && notes.memberDocId) {
+          await fulfillMemberRenewalPaymentLink({ paymentLink: pl, notes });
+        }
       }
       res.json({ received: true });
     } catch (err) {
       console.error('Webhook error:', err.message);
       res.status(500).json({ error: 'Webhook processing failed' }); // Razorpay will retry; fulfilment is idempotent
+    }
+  });
+
+  // ── Meta WhatsApp Cloud API webhook (raw body for HMAC, owner bot commands) ─
+  app.get('/api/whatsapp/webhook', (req, res) => {
+    const mode = req.query?.['hub.mode'];
+    const token = req.query?.['hub.verify_token'];
+    const challenge = req.query?.['hub.challenge'];
+    if (mode === 'subscribe' && env.WA_VERIFY_TOKEN && typeof token === 'string' && safeEqualStringHash(token, env.WA_VERIFY_TOKEN)) {
+      return res.status(200).send(String(challenge || ''));
+    }
+    return res.status(403).json({ error: 'Webhook verification failed' });
+  });
+
+  app.post('/api/whatsapp/webhook', express.raw({ type: '*/*', limit: '256kb' }), async (req, res) => {
+    const appSecret = env.WA_APP_SECRET;
+    if (!appSecret || !db) return res.status(503).json({ error: 'WhatsApp webhook not configured' });
+    const sigHeader = req.get('X-Hub-Signature-256') || '';
+    if (!Buffer.isBuffer(req.body) || !sigHeader.startsWith('sha256=')) {
+      return res.status(400).json({ error: 'Invalid signature' });
+    }
+    const providedHex = sigHeader.slice('sha256='.length);
+    if (!safeEqualHex(hmacHex(appSecret, req.body), providedHex)) {
+      return res.status(400).json({ error: 'Invalid signature' });
+    }
+    try {
+      const payload = JSON.parse(req.body.toString('utf8'));
+      const entries = Array.isArray(payload?.entry) ? payload.entry : [];
+      for (const entry of entries) {
+        const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+        for (const change of changes) {
+          const messages = Array.isArray(change?.value?.messages) ? change.value.messages : [];
+          for (const msg of messages) {
+            if (msg?.type === 'text' && msg?.from && msg?.text?.body) {
+              await handleOwnerWhatsAppCommand({ fromRaw: msg.from, textRaw: msg.text.body });
+            }
+          }
+        }
+      }
+      res.json({ received: true });
+    } catch (err) {
+      console.error('WhatsApp webhook error:', err.message);
+      res.status(500).json({ error: 'Webhook processing failed' });
     }
   });
 
@@ -551,6 +600,556 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
     return crypto.timingSafeEqual(ha, hb);
   }
 
+  function normalizePhone(raw) {
+    if (!raw) return null;
+    const digits = String(raw).replace(/\D/g, '');
+    if (digits.length === 10) return '91' + digits;
+    if (digits.length >= 11 && digits.length <= 15) return digits;
+    return null;
+  }
+
+  function formatDateIN(d) {
+    if (!d) return '—';
+    const dt = d instanceof Date ? d : toDateObj(d);
+    if (!dt) return '—';
+    const dd = String(dt.getUTCDate()).padStart(2, '0');
+    const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    return `${dd}/${mm}/${dt.getUTCFullYear()}`;
+  }
+
+  async function sendWhatsAppText({ to, text }) {
+    const phone = normalizePhone(to);
+    if (!phone || !text) return { ok: false, skipped: true };
+    if (!env.WA_PHONE_NUMBER_ID || !env.WA_ACCESS_TOKEN) {
+      return { ok: false, skipped: true };
+    }
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetchFn(`https://graph.facebook.com/v21.0/${env.WA_PHONE_NUMBER_ID}/messages`, {
+        method: 'POST',
+        signal: ctl.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${env.WA_ACCESS_TOKEN}`,
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to: phone,
+          type: 'text',
+          text: { body: String(text).slice(0, 4000) },
+        }),
+      });
+      if (!r.ok) {
+        const bodyText = await r.text().catch(() => '');
+        console.warn('[MSG WA] send failed:', r.status, bodyText.slice(0, 200));
+        return { ok: false, status: r.status };
+      }
+      return { ok: true };
+    } catch (err) {
+      console.warn('[MSG WA] send error:', err?.message || err);
+      return { ok: false, error: err?.message || 'network_error' };
+    } finally { clearTimeout(timer); }
+  }
+
+  async function sendWhatsAppMessage({ to, templateName, params = [], fallbackText }) {
+    const phone = normalizePhone(to);
+    if (!phone) return { ok: false, skipped: true };
+    if (!env.WA_PHONE_NUMBER_ID || !env.WA_ACCESS_TOKEN) return { ok: false, skipped: true };
+    if (env.WA_USE_TEMPLATES === 'true' && templateName) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 12000);
+      try {
+        const r = await fetchFn(`https://graph.facebook.com/v21.0/${env.WA_PHONE_NUMBER_ID}/messages`, {
+          method: 'POST',
+          signal: ctl.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${env.WA_ACCESS_TOKEN}`,
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            to: phone,
+            type: 'template',
+            template: {
+              name: templateName,
+              language: { code: env.WA_TEMPLATE_LANG || 'en' },
+              components: params.length ? [{
+                type: 'body',
+                parameters: params.map(p => ({ type: 'text', text: String(p) })),
+              }] : [],
+            },
+          }),
+        });
+        if (r.ok) return { ok: true, via: 'template' };
+      } catch {} finally { clearTimeout(timer); }
+    }
+    return sendWhatsAppText({ to: phone, text: fallbackText });
+  }
+
+  async function createRazorpayPaymentLink({ amountPaise, description, customerName, customerPhone, notes = {} }) {
+    if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) return null;
+    if (!Number.isFinite(amountPaise) || amountPaise < 100) return null;
+    const authHeader = 'Basic ' + Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString('base64');
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetchFn('https://api.razorpay.com/v1/payment_links', {
+        method: 'POST',
+        signal: ctl.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: authHeader,
+        },
+        body: JSON.stringify({
+          amount: Math.round(amountPaise),
+          currency: 'INR',
+          description: String(description || 'Gym Membership Renewal').slice(0, 200),
+          customer: {
+            name: String(customerName || 'Member').slice(0, 80),
+            ...(normalizePhone(customerPhone) ? { contact: `+${normalizePhone(customerPhone)}` } : {}),
+          },
+          notify: { sms: false, email: false },
+          reminder_enable: false,
+          notes,
+        }),
+      });
+      if (!r.ok) return null;
+      const data = await r.json().catch(() => ({}));
+      return data.short_url || null;
+    } catch { return null; } finally { clearTimeout(timer); }
+  }
+
+  async function notifyOwnerMemberPaid({ gymId, gym, memberName, amount, planName, method = 'QR / UPI', endDate = null, pending = false }) {
+    const amtText = `₹${Number(amount || 0).toLocaleString('en-IN')}`;
+    const expiryPart = endDate ? `\nValid till: ${formatDateIN(endDate)}` : '';
+    const title = pending ? 'QR Payment Reported (Confirm)' : 'Membership Payment Received';
+    const waText = pending
+      ? `💰 Payment Alert (Please Verify)\nMember: ${memberName}\nPlan: ${planName}\nAmount: ${amtText}\nMethod: ${method}${expiryPart}\n\nReply "paid ${memberName.split(' ')[0]}" or tap Confirm in MSG to activate.`
+      : `✅ Payment Received!\nMember: ${memberName}\nPlan: ${planName}\nAmount: ${amtText}\nMethod: ${method}${expiryPart}\nStatus: Active`;
+    const pushBody = `${memberName} · ${planName} · ${amtText} (${method})${pending ? ' — tap to confirm' : ''}`;
+
+    let ownerNotifiedWhatsApp = false;
+    let ownerNotifiedPush = false;
+    const ownerPhone = normalizePhone(gym?.settings?.ownerWhatsAppPhone);
+    if (ownerPhone) {
+      const waRes = await sendWhatsAppText({ to: ownerPhone, text: waText });
+      ownerNotifiedWhatsApp = !!waRes.ok;
+    }
+    if (gym?.ownerUid) {
+      const { sentCount } = await sendToUser({
+        uid: gym.ownerUid,
+        title,
+        body: pushBody,
+        data: { route: 'memberships', type: pending ? 'qr_payment_pending' : 'payment_received' },
+      });
+      ownerNotifiedPush = sentCount > 0;
+      await logDelivery({ gymId, uid: gym.ownerUid, type: pending ? 'qr_payment_pending' : 'payment_received', title, body: pushBody });
+    }
+    return { ownerNotifiedWhatsApp, ownerNotifiedPush, waText };
+  }
+
+  async function findGymByCodeAny(rawCode) {
+    const code = String(rawCode || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{4,12}$/.test(code)) return null;
+    const idxSnap = await db.doc(`gymCodes/${code}`).get();
+    if (idxSnap.exists && idxSnap.data()?.gymId) {
+      const gSnap = await db.doc(`gyms/${idxSnap.data().gymId}`).get();
+      if (gSnap.exists) return { id: gSnap.id, data: gSnap.data() };
+    }
+    const qSnap = await db.collection('gyms').where('gymCode', '==', code).limit(1).get();
+    if (!qSnap.empty) {
+      const d = qSnap.docs[0];
+      return { id: d.id, data: d.data() };
+    }
+    return null;
+  }
+
+  async function activateOrRenewMember({ gymId, memberDocId, member, planPrice, planDays, planId, planName, method, amountOverride }) {
+    const nowMs = now();
+    const days = Number(planDays) > 0 ? Number(planDays) : 30;
+    const amount = Number.isFinite(amountOverride) && amountOverride > 0
+      ? Number(amountOverride)
+      : (Number(planPrice) || Number(member.membershipPlanPrice) || 0);
+
+    const existingEnd = toDateObj(member.membershipEndDate);
+    let newEnd;
+    if (member.membershipStatus === 'pending_payment' && existingEnd && existingEnd.getTime() > nowMs) {
+      newEnd = existingEnd;
+    } else {
+      const baseMs = (existingEnd && existingEnd.getTime() > nowMs) ? existingEnd.getTime() : nowMs;
+      newEnd = new Date(baseMs + days * DAY_MS);
+    }
+
+    const effectivePlanName = planName || member.membershipPlanName || 'Membership';
+    const ts = new Date(nowMs);
+    await db.doc(`members/${memberDocId}`).update({
+      membershipStatus: 'active',
+      ...(planId ? { membershipPlanId: planId } : {}),
+      membershipPlanName: effectivePlanName,
+      ...(amount > 0 ? { membershipPlanPrice: amount } : {}),
+      membershipEndDate: newEnd,
+      updatedAt: ts,
+    });
+
+    if (amount > 0) {
+      await db.collection(`gyms/${gymId}/payments`).add({
+        gymId,
+        memberUid: member.uid || memberDocId,
+        memberName: member.name || 'Member',
+        planId: planId || member.membershipPlanId || '',
+        planName: effectivePlanName,
+        amount,
+        method: method || 'Cash',
+        date: ts.toISOString().slice(0, 10),
+        createdAt: ts,
+      });
+    }
+
+    return { amount, endDate: newEnd, planName: effectivePlanName };
+  }
+
+  async function fulfillMemberRenewalPaymentLink({ paymentLink, notes }) {
+    const fresh = await claimIdempotencyKey(`pl_${paymentLink.id}`, 365 * DAY_MS);
+    if (!fresh) return { duplicate: true };
+    const { gymId, memberDocId, planId, planName } = notes;
+    const [gymSnap, memberSnap] = await Promise.all([
+      db.doc(`gyms/${gymId}`).get(),
+      db.doc(`members/${memberDocId}`).get(),
+    ]);
+    if (!gymSnap.exists || !memberSnap.exists) return { skipped: true };
+    const gym = gymSnap.data();
+    const member = memberSnap.data();
+    let planData = {};
+    if (planId) {
+      const pSnap = await db.doc(`gyms/${gymId}/membership_plans/${planId}`).get();
+      if (pSnap.exists) planData = pSnap.data();
+    }
+    const paidAmount = paymentLink.amount_paid ? Math.round(paymentLink.amount_paid / 100) : Number(planData.price || member.membershipPlanPrice || 0);
+    const result = await activateOrRenewMember({
+      gymId,
+      memberDocId,
+      member,
+      planPrice: planData.price,
+      planDays: planData.durationDays,
+      planId: planId || member.membershipPlanId,
+      planName: planName || planData.name || member.membershipPlanName,
+      method: 'Razorpay UPI',
+      amountOverride: paidAmount,
+    });
+
+    if (member.phone) {
+      await sendWhatsAppMessage({
+        to: member.phone,
+        templateName: 'msg_renewal_confirmed',
+        params: [member.name || 'Member', gym.name || 'your gym', result.planName, formatDateIN(result.endDate)],
+        fallbackText: `✅ Payment Received!\nHi ${member.name || 'there'}, your ${result.planName} at ${gym.name || 'your gym'} (₹${result.amount.toLocaleString('en-IN')}) is now ACTIVE till ${formatDateIN(result.endDate)}. See you in the gym!`,
+      });
+    }
+    if (member.uid && !String(member.uid).startsWith('walkin_') && !String(member.uid).startsWith('imported_')) {
+      await sendToUser({
+        uid: member.uid,
+        title: 'Membership Renewed!',
+        body: `Your ${result.planName} is active till ${formatDateIN(result.endDate)}.`,
+        data: { route: 'membership', type: 'membership_renewed' },
+      });
+    }
+    await notifyOwnerMemberPaid({
+      gymId,
+      gym,
+      memberName: member.name || 'Member',
+      amount: result.amount,
+      planName: result.planName,
+      method: 'Razorpay UPI',
+      endDate: result.endDate,
+      pending: false,
+    });
+    return { ok: true, ...result };
+  }
+
+  async function handleOwnerWhatsAppCommand({ fromRaw, textRaw }) {
+    const fromPhone = normalizePhone(fromRaw);
+    const text = String(textRaw || '').trim();
+    if (!fromPhone || !text) return;
+
+    const gymsSnap = await db.collection('gyms').get();
+    const matchedGym = gymsSnap.docs.find(d => normalizePhone(d.data()?.settings?.ownerWhatsAppPhone) === fromPhone);
+    if (!matchedGym) return; // Ignore non-owner numbers silently
+
+    const gymId = matchedGym.id;
+    const gym = matchedGym.data() || {};
+    const lower = text.toLowerCase();
+    const nowMs = now();
+    const today = new Date(nowMs).toISOString().slice(0, 10);
+
+    if (lower === 'report' || lower === 'summary' || lower === 'hisaab') {
+      const [membersSnap, plansSnap, logsSnap] = await Promise.all([
+        db.collection('members').where('gymId', '==', gymId).get(),
+        db.collection(`gyms/${gymId}/membership_plans`).get(),
+        db.collection(`notifDelivery/${gymId}/logs`).get(),
+      ]);
+      const planPrices = {};
+      plansSnap.docs.forEach(d => { planPrices[d.id] = Number(d.data()?.price) || 0; });
+
+      let activeCount = 0;
+      let joinedToday = 0;
+      let expiringSoon = 0;
+      let pendingCount = 0;
+      let pendingAmount = 0;
+
+      for (const d of membersSnap.docs) {
+        const m = d.data();
+        if (m.status === 'deleted') continue;
+        const jDate = toDateObj(m.joinedAt);
+        if (jDate && jDate.toISOString().slice(0, 10) === today) joinedToday += 1;
+        const end = toDateObj(m.membershipEndDate);
+        const daysLeft = end ? Math.ceil((end.getTime() - nowMs) / DAY_MS) : null;
+        const price = Number(m.membershipPlanPrice) || planPrices[m.membershipPlanId] || 0;
+        if (m.membershipStatus === 'pending_payment' || (daysLeft !== null && daysLeft < 0)) {
+          pendingCount += 1;
+          pendingAmount += price;
+        } else if (m.membershipStatus === 'active' || (daysLeft !== null && daysLeft >= 0)) {
+          activeCount += 1;
+          if (daysLeft !== null && daysLeft <= 7) expiringSoon += 1;
+        }
+      }
+      const remindersToday = logsSnap.docs.filter(d => d.data()?.sentDate === today && String(d.data()?.type || '').includes('reminder')).length;
+      const reply = [
+        `📊 ${gym.name || 'Gym'} — Live Report`,
+        `Active members: ${activeCount}`,
+        `Joined today: ${joinedToday}`,
+        `Reminders sent today: ${remindersToday}`,
+        `Expiring soon (≤7d): ${expiringSoon}`,
+        `Fees pending: ${pendingCount} (₹${pendingAmount.toLocaleString('en-IN')})`,
+      ].join('\n');
+      await sendWhatsAppText({ to: fromPhone, text: reply });
+      return;
+    }
+
+    const paidMatch = /^paid\s+(.+)$/i.exec(text);
+    if (paidMatch) {
+      const queryRaw = paidMatch[1].trim();
+      const queryLower = queryRaw.toLowerCase();
+      const queryDigits = queryRaw.replace(/\D/g, '');
+      const membersSnap = await db.collection('members').where('gymId', '==', gymId).get();
+      const matches = membersSnap.docs
+        .map(d => ({ id: d.id, ...d.data() }))
+        .filter(m => {
+          if (m.status === 'deleted') return false;
+          const nameOk = String(m.name || '').toLowerCase().includes(queryLower);
+          const phoneOk = queryDigits.length >= 4 && String(m.phone || '').replace(/\D/g, '').includes(queryDigits);
+          return nameOk || phoneOk;
+        });
+
+      if (matches.length === 0) {
+        await sendWhatsAppText({ to: fromPhone, text: `No member found matching "${queryRaw}". Try full name or last 4 digits of phone.` });
+        return;
+      }
+      if (matches.length > 1) {
+        const list = matches.slice(0, 6).map((m, i) => {
+          const tail = String(m.phone || '').replace(/\D/g, '').slice(-4);
+          return `${i + 1}. ${m.name || 'Member'}${tail ? ` (${tail})` : ''}`;
+        }).join('\n');
+        await sendWhatsAppText({ to: fromPhone, text: `Multiple members match "${queryRaw}":\n${list}\n\nReply with full name or phone digits, e.g. "paid ${matches[0].name}".` });
+        return;
+      }
+
+      const target = matches[0];
+      let planData = {};
+      if (target.membershipPlanId) {
+        const pSnap = await db.doc(`gyms/${gymId}/membership_plans/${target.membershipPlanId}`).get();
+        if (pSnap.exists) planData = pSnap.data();
+      }
+      const res = await activateOrRenewMember({
+        gymId,
+        memberDocId: target.id,
+        member: target,
+        planPrice: planData.price,
+        planDays: planData.durationDays,
+        planId: target.membershipPlanId,
+        planName: planData.name || target.membershipPlanName,
+        method: 'Cash',
+      });
+      await sendWhatsAppText({
+        to: fromPhone,
+        text: `✅ ${target.name}: cash payment of ₹${res.amount.toLocaleString('en-IN')} recorded.\nPlan: ${res.planName}\nRenewed till: ${formatDateIN(res.endDate)}`,
+      });
+      if (target.phone) {
+        await sendWhatsAppMessage({
+          to: target.phone,
+          templateName: 'msg_renewal_confirmed',
+          params: [target.name || 'Member', gym.name || 'your gym', res.planName, formatDateIN(res.endDate)],
+          fallbackText: `✅ Payment Received!\nHi ${target.name || 'there'}, your ${res.planName} at ${gym.name || 'your gym'} (₹${res.amount.toLocaleString('en-IN')}) is active till ${formatDateIN(res.endDate)}.`,
+        });
+      }
+      if (target.uid && !String(target.uid).startsWith('walkin_') && !String(target.uid).startsWith('imported_')) {
+        await sendToUser({
+          uid: target.uid,
+          title: 'Membership Activated!',
+          body: `Your ${res.planName} is now active till ${formatDateIN(res.endDate)}.`,
+          data: { route: 'membership', type: 'membership_assigned' },
+        });
+      }
+    }
+  }
+
+  // ── Public Counter QR Walk-In Routes (no login required) ──────────────────
+  app.get('/api/public/gym/:code', limit('pub-gym', 30, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const gymHit = await findGymByCodeAny(req.params.code);
+      if (!gymHit) return res.status(404).json({ error: 'Gym not found for this QR code.' });
+      const plansSnap = await db.collection(`gyms/${gymHit.id}/membership_plans`).get();
+      const plans = plansSnap.docs
+        .map(d => ({ id: d.id, ...d.data() }))
+        .filter(p => p.isActive !== false)
+        .map(p => ({
+          id: p.id,
+          name: p.name || 'Membership',
+          price: Number(p.price) || 0,
+          durationDays: Number(p.durationDays) || 30,
+          description: p.description || '',
+        }));
+      res.json({
+        gymId: gymHit.id,
+        code: gymHit.data.gymCode || String(req.params.code).toUpperCase(),
+        name: gymHit.data.name || 'Gym',
+        upiId: gymHit.data.settings?.upiId || '',
+        ownerWhatsAppPhone: normalizePhone(gymHit.data.settings?.ownerWhatsAppPhone),
+        plans,
+      });
+    } catch (err) { handleErr(res, err, 'Failed to load gym'); }
+  });
+
+  app.post('/api/public/walkin-register', limit('pub-walkin', 10, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const { code, name, phone, planId, startDate } = req.body || {};
+      const cleanName = typeof name === 'string' ? name.trim().slice(0, 100) : '';
+      const cleanPhone = normalizePhone(phone);
+      if (cleanName.length < 2) return res.status(400).json({ error: 'Please enter a valid full name.' });
+      if (!cleanPhone) return res.status(400).json({ error: 'Please enter a valid WhatsApp number.' });
+      if (!planId || typeof planId !== 'string') return res.status(400).json({ error: 'Please select a membership plan.' });
+      const startStr = /^\d{4}-\d{2}-\d{2}$/.test(startDate || '') ? startDate : new Date(now()).toISOString().slice(0, 10);
+
+      const gymHit = await findGymByCodeAny(code);
+      if (!gymHit) return res.status(404).json({ error: 'Gym not found.' });
+      const gymId = gymHit.id;
+      const gym = gymHit.data || {};
+
+      const planSnap = await db.doc(`gyms/${gymId}/membership_plans/${planId}`).get();
+      if (!planSnap.exists) return res.status(404).json({ error: 'Selected plan not found.' });
+      const plan = planSnap.data();
+      const amount = Number(plan.price) || 0;
+      const durationDays = Number(plan.durationDays) > 0 ? Number(plan.durationDays) : 30;
+      const startObj = new Date(`${startStr}T00:00:00.000Z`);
+      const endObj = new Date(startObj.getTime() + durationDays * DAY_MS);
+      const endStr = endObj.toISOString().slice(0, 10);
+
+      const uid = `walkin_${now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const memberDocId = `${gymId}_${uid}`;
+      const receiptToken = crypto.randomBytes(16).toString('hex');
+
+      await db.doc(`members/${memberDocId}`).set({
+        uid,
+        gymId,
+        name: cleanName,
+        phone: cleanPhone,
+        email: '',
+        role: 'member',
+        status: 'active',
+        membershipStatus: 'pending_payment',
+        membershipPlanId: planId,
+        membershipPlanName: plan.name || 'Membership',
+        membershipPlanPrice: amount,
+        membershipStartDate: startObj,
+        membershipEndDate: endObj,
+        source: 'qr_walkin',
+        receiptToken,
+        joinedAt: new Date(now()),
+      });
+
+      const paymentLinkUrl = await createRazorpayPaymentLink({
+        amountPaise: Math.round(amount * 100),
+        description: `${gym.name || 'Gym'} — ${plan.name || 'Membership'} (${cleanName})`,
+        customerName: cleanName,
+        customerPhone: cleanPhone,
+        notes: { kind: 'member_renewal', gymId, memberDocId, planId, memberName: cleanName, planName: plan.name || 'Membership' },
+      });
+
+      // Immediate welcome message to member via Meta WhatsApp Cloud API (if configured)
+      await sendWhatsAppMessage({
+        to: cleanPhone,
+        templateName: 'msg_welcome',
+        params: [cleanName, gym.name || 'our gym', plan.name || 'Membership', startStr, endStr],
+        fallbackText: `Welcome to ${gym.name || 'our gym'}, ${cleanName}! 💪\nPlan: ${plan.name || 'Membership'} (₹${amount.toLocaleString('en-IN')})\nStart: ${startStr}\nExpiry: ${endStr}\n\nWe'll remind you on WhatsApp before your plan expires.${paymentLinkUrl ? `\n\nPay online: ${paymentLinkUrl}` : ''}`,
+      });
+
+      const ownerPhone = normalizePhone(gym.settings?.ownerWhatsAppPhone);
+      const waOwnerText = `Hi! I just registered via QR & paid at ${gym.name || 'your gym'}:\nName: ${cleanName}\nPlan: ${plan.name || 'Membership'}\nAmount: ₹${amount.toLocaleString('en-IN')}\nPhone: +${cleanPhone}\nStart: ${startStr}\nExpiry: ${endStr}`;
+      const ownerWhatsAppLink = ownerPhone
+        ? `https://wa.me/${ownerPhone}?text=${encodeURIComponent(waOwnerText)}`
+        : '';
+
+      res.json({
+        ok: true,
+        memberDocId,
+        receiptToken,
+        gymName: gym.name || 'Gym',
+        planName: plan.name || 'Membership',
+        amount,
+        startDate: startStr,
+        endDate: endStr,
+        upiId: gym.settings?.upiId || '',
+        paymentLinkUrl,
+        ownerWhatsAppPhone: ownerPhone,
+        ownerWhatsAppLink,
+      });
+    } catch (err) { handleErr(res, err, 'Walk-in registration failed'); }
+  });
+
+  app.post('/api/public/walkin-paid-notify', limit('pub-walkin-paid', 10, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const { gymId, memberDocId, receiptToken, paymentRef } = req.body || {};
+      if (!gymId || !memberDocId || !receiptToken) {
+        return res.status(400).json({ error: 'Missing required payment notification fields.' });
+      }
+      const [gymSnap, memSnap] = await Promise.all([
+        db.doc(`gyms/${gymId}`).get(),
+        db.doc(`members/${memberDocId}`).get(),
+      ]);
+      if (!gymSnap.exists || !memSnap.exists) return res.status(404).json({ error: 'Registration not found.' });
+      const mem = memSnap.data();
+      if (mem.gymId !== gymId || !mem.receiptToken || !safeEqualStringHash(receiptToken, mem.receiptToken)) {
+        return res.status(403).json({ error: 'Invalid receipt token.' });
+      }
+
+      const fresh = await claimIdempotencyKey(`walkin_paid_notify_${memberDocId}`, DAY_MS);
+      if (!fresh) return res.json({ ok: true, duplicate: true, ownerNotifiedWhatsApp: true, ownerNotifiedPush: true });
+
+      const cleanRef = typeof paymentRef === 'string' ? paymentRef.trim().slice(0, 80) : '';
+      await db.doc(`members/${memberDocId}`).update({
+        qrPaymentReportedAt: new Date(now()),
+        ...(cleanRef ? { qrPaymentRef: cleanRef } : {}),
+      });
+
+      const methodLabel = cleanRef ? `QR / UPI (Ref: ${cleanRef})` : 'QR / UPI';
+      const notifyRes = await notifyOwnerMemberPaid({
+        gymId,
+        gym: gymSnap.data(),
+        memberName: mem.name || 'Member',
+        amount: Number(mem.membershipPlanPrice) || 0,
+        planName: mem.membershipPlanName || 'Membership',
+        method: methodLabel,
+        endDate: mem.membershipEndDate,
+        pending: true,
+      });
+
+      res.json({ ok: true, ...notifyRes });
+    } catch (err) { handleErr(res, err, 'Payment notification failed'); }
+  });
+
   async function getPrefs(uid, role) {
     try {
       const snap = await db.doc(`users/${uid}/notifPrefs/${role}`).get();
@@ -881,6 +1480,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
       ok: true,
       expiredMarked: 0,
       expiryRemindersSent: 0,
+      winbackRemindersSent: 0,
       campaignsDispatched: 0,
       inactivitySent: 0,
       digestsSent: 0,
@@ -913,19 +1513,35 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
           const { uid, name, membershipEndDate, membershipStatus, membershipPlanName } = mem;
           const endDate = toDateObj(membershipEndDate);
 
-          // 1. Membership expiry & 0–3 day reminders
+          // 1. Membership expiry & 3-stage reminders (-3d before, 0d expiry day, +3d win-back)
           if (endDate) {
             const endDateKey = endDate.toISOString().slice(0, 10);
             const daysLeft = Math.ceil((endDate.getTime() - nowMs) / DAY_MS);
-            if (daysLeft >= 0 && daysLeft <= 7) expiringCount += 1;
+            if (daysLeft >= 0 && daysLeft <= 7 && membershipStatus !== 'pending_payment') expiringCount += 1;
+            const memberPhone = normalizePhone(mem.phone);
 
-            if (daysLeft < 0 && membershipStatus !== 'expired') {
+            if (daysLeft < 0 && membershipStatus !== 'expired' && membershipStatus !== 'pending_payment') {
               const fresh = await claimIdempotencyKey(`mem_expired_${gymId}_${uid}_${endDateKey}`, 30 * DAY_MS);
               if (fresh) {
                 await db.doc(`members/${mem.id}`).update({ membershipStatus: 'expired', updatedAt: new Date(nowMs) }).catch(() => {});
+                const payLink = await createRazorpayPaymentLink({
+                  amountPaise: Math.round((Number(mem.membershipPlanPrice) || 0) * 100),
+                  description: `${gym.name || 'Gym'} — ${membershipPlanName || 'Membership'} Renewal`,
+                  customerName: name || 'Member',
+                  customerPhone: memberPhone,
+                  notes: { kind: 'member_renewal', gymId, memberDocId: mem.id, planId: mem.membershipPlanId || '', memberName: name || 'Member', planName: membershipPlanName || 'Membership' },
+                });
                 const mTitle = 'Your Membership Expired';
                 const mBody = `Your ${membershipPlanName || 'gym'} membership has expired. Renew to keep training!`;
                 await sendToUser({ uid, title: mTitle, body: mBody, data: { route: 'membership', type: 'membership_essential' } });
+                if (memberPhone) {
+                  await sendWhatsAppMessage({
+                    to: memberPhone,
+                    templateName: 'msg_expiry_day',
+                    params: [name || 'Member', membershipPlanName || 'Membership', payLink || 'Visit front desk'],
+                    fallbackText: `Hi ${name || 'there'}, your ${membershipPlanName || 'gym'} membership expired today. Renew now to keep training!${payLink ? `\n\nPay here: ${payLink}` : ''}`,
+                  });
+                }
                 await logDelivery({ gymId, uid, type: 'membership', title: mTitle, body: mBody });
                 if (ownerUid) {
                   const oPrefs = await getPrefs(ownerUid, 'owner');
@@ -940,16 +1556,57 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
                 }
                 summary.expiredMarked += 1;
               }
-            } else if (daysLeft >= 0 && daysLeft <= 3 && membershipStatus !== 'expired') {
-              const bucket = daysLeft <= 1 ? 'final' : '3d';
+            }
+
+            if (daysLeft >= 0 && daysLeft <= 3 && membershipStatus !== 'expired' && membershipStatus !== 'pending_payment') {
+              const bucket = daysLeft === 0 ? '0d' : '3d';
               const fresh = await claimIdempotencyKey(`mem_expiring_${gymId}_${uid}_${endDateKey}_${bucket}`, 7 * DAY_MS);
               if (fresh) {
+                const payLink = await createRazorpayPaymentLink({
+                  amountPaise: Math.round((Number(mem.membershipPlanPrice) || 0) * 100),
+                  description: `${gym.name || 'Gym'} — ${membershipPlanName || 'Membership'} Renewal`,
+                  customerName: name || 'Member',
+                  customerPhone: memberPhone,
+                  notes: { kind: 'member_renewal', gymId, memberDocId: mem.id, planId: mem.membershipPlanId || '', memberName: name || 'Member', planName: membershipPlanName || 'Membership' },
+                });
                 const whenLabel = daysLeft === 0 ? 'today' : `in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`;
-                const title = 'Membership Expiring Soon';
+                const title = daysLeft === 0 ? 'Membership Expires Today' : 'Membership Expiring Soon';
                 const body = `Your ${membershipPlanName || 'gym'} membership expires ${whenLabel}. Renew at the front desk to keep training!`;
                 await sendToUser({ uid, title, body, data: { route: 'membership', type: 'membership_reminder' } });
+                if (memberPhone) {
+                  await sendWhatsAppMessage({
+                    to: memberPhone,
+                    templateName: daysLeft === 0 ? 'msg_expiry_day' : 'msg_expiry_3d',
+                    params: [name || 'Member', membershipPlanName || 'Membership', endDateKey, payLink || 'Visit front desk'],
+                    fallbackText: `Hi ${name || 'there'}, your ${membershipPlanName || 'gym'} membership expires ${whenLabel} (${formatDateIN(endDate)}).${payLink ? `\n\nPay online to auto-renew: ${payLink}` : '\n\nRenew at the gym desk to keep training!'}`,
+                  });
+                }
                 await logDelivery({ gymId, uid, type: 'membership_reminder', title, body });
                 summary.expiryRemindersSent += 1;
+              }
+            } else if (daysLeft <= -3 && daysLeft >= -5 && membershipStatus !== 'pending_payment') {
+              const fresh = await claimIdempotencyKey(`mem_winback_${gymId}_${uid}_${endDateKey}`, 30 * DAY_MS);
+              if (fresh) {
+                const payLink = await createRazorpayPaymentLink({
+                  amountPaise: Math.round((Number(mem.membershipPlanPrice) || 0) * 100),
+                  description: `${gym.name || 'Gym'} — ${membershipPlanName || 'Membership'} Comeback Renewal`,
+                  customerName: name || 'Member',
+                  customerPhone: memberPhone,
+                  notes: { kind: 'member_renewal', gymId, memberDocId: mem.id, planId: mem.membershipPlanId || '', memberName: name || 'Member', planName: membershipPlanName || 'Membership' },
+                });
+                const title = 'We miss you — renew your plan!';
+                const body = `Your ${membershipPlanName || 'gym'} plan expired ${Math.abs(daysLeft)} days ago. Come back anytime!`;
+                await sendToUser({ uid, title, body, data: { route: 'membership', type: 'membership_winback' } });
+                if (memberPhone) {
+                  await sendWhatsAppMessage({
+                    to: memberPhone,
+                    templateName: 'msg_winback_3d',
+                    params: [name || 'Member', membershipPlanName || 'Membership', payLink || 'Visit front desk'],
+                    fallbackText: `Plan expired! Come back to ${gym.name || 'the gym'}, ${name || 'friend'} — your renewal link is ready.${payLink ? `\n\nRenew now: ${payLink}` : ''}`,
+                  });
+                }
+                await logDelivery({ gymId, uid, type: 'membership_reminder', title, body });
+                summary.winbackRemindersSent += 1;
               }
             }
           }

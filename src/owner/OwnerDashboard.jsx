@@ -256,6 +256,38 @@ export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMod
   const [showTutorial, setShowTutorial]   = useState(() => {
     try { return !localStorage.getItem('msg_owner_tutorial_done'); } catch { return false; }
   });
+  const [pinLocked, setPinLocked] = useState(() => {
+    try {
+      return Boolean(localStorage.getItem('msg_owner_pin_hash')) && sessionStorage.getItem('msg_owner_pin_unlocked') !== '1';
+    } catch { return false; }
+  });
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+
+  const handlePinDigit = async (digit) => {
+    if (pinInput.length >= 4) return;
+    const next = pinInput + digit;
+    setPinInput(next);
+    setPinError('');
+    if (next.length === 4) {
+      try {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(next));
+        const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+        const stored = localStorage.getItem('msg_owner_pin_hash');
+        if (hex === stored) {
+          sessionStorage.setItem('msg_owner_pin_unlocked', '1');
+          setPinLocked(false);
+          setPinInput('');
+        } else {
+          setPinError('Incorrect PIN');
+          setTimeout(() => setPinInput(''), 300);
+        }
+      } catch {
+        setPinError('Unable to verify PIN');
+        setPinInput('');
+      }
+    }
+  };
 
   // Greeting based on local time
   const getGreeting = () => {
@@ -391,6 +423,53 @@ export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMod
 
       {/* Tutorial overlay */}
       {showTutorial && <OwnerTutorial onDone={() => setShowTutorial(false)} />}
+
+      {/* Optional 4-digit Owner PIN Lock overlay */}
+      {pinLocked && (
+        <div style={{
+          position: 'fixed', inset: 0, zIndex: 9998,
+          background: C.bg, display: 'flex', flexDirection: 'column',
+          alignItems: 'center', justifyContent: 'center', padding: 24,
+        }}>
+          <div style={{ fontFamily: fb, fontSize: 22, fontWeight: 800, color: C.text, marginBottom: 6 }}>Owner Dashboard Locked</div>
+          <div style={{ fontSize: 13, color: C.sub, marginBottom: 24 }}>Enter your 4-digit PIN</div>
+          <div style={{ display: 'flex', gap: 14, marginBottom: 14 }}>
+            {[0, 1, 2, 3].map(i => (
+              <div key={i} style={{
+                width: 14, height: 14, borderRadius: '50%',
+                background: i < pinInput.length ? C.accent : C.s3,
+                border: `1px solid ${i < pinInput.length ? C.accent : C.border}`,
+              }} />
+            ))}
+          </div>
+          <div style={{ height: 18, fontSize: 12, color: C.red, marginBottom: 14 }}>{pinError}</div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 72px)', gap: 12 }}>
+            {['1','2','3','4','5','6','7','8','9','','0','del'].map((k, idx) => (
+              k === '' ? <div key={idx} /> : (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => k === 'del' ? setPinInput(p => p.slice(0, -1)) : handlePinDigit(k)}
+                  style={{
+                    height: 60, borderRadius: 16, background: C.s1,
+                    border: `1px solid ${C.border}`, color: C.text,
+                    fontFamily: fb, fontSize: k === 'del' ? 14 : 22, fontWeight: 700, cursor: 'pointer',
+                  }}
+                >
+                  {k === 'del' ? '←' : k}
+                </button>
+              )
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => { sessionStorage.removeItem('msg_owner_pin_unlocked'); onLogout?.(); }}
+            style={{ marginTop: 28, background: 'none', border: 'none', color: C.muted, fontSize: 12, fontFamily: fn, cursor: 'pointer' }}
+          >
+            Sign Out
+          </button>
+        </div>
+      )}
 
       {/* Premium popup */}
       {showPremiumPopup && (
@@ -611,6 +690,8 @@ function DashboardTab({
   const [showPeriodPicker, setShowPeriodPicker] = useState(false);
   const [todayCheckIns, setTodayCheckIns] = useState(0);
   const [todayRevenue, setTodayRevenue] = useState(0);
+  const [planPriceMap, setPlanPriceMap] = useState({});
+  const [rawMembers, setRawMembers] = useState([]);
   const isDark = !C.isLight;
 
   // ── Real-time listeners — all three update instantly on any data change ─────
@@ -634,7 +715,8 @@ function DashboardTab({
           .onSnapshot(snap => {
             try {
               const now = Date.now();
-              const members = snap.docs.map(d => d.data());
+              const members = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+              setRawMembers(members);
               const total = members.length;
               const threeDaysAgo = now - 3 * 86400000;
               const sevenDaysAgo = now - 7 * 86400000;
@@ -718,6 +800,18 @@ function DashboardTab({
             }, () => setTodayRevenue(0))
         );
       } catch { setTodayRevenue(0); }
+
+      // 5. Membership plans map (for Fees Pending totals)
+      try {
+        unsubs.push(
+          db.collection(`gyms/${gymId}/membership_plans`)
+            .onSnapshot(snap => {
+              const map = {};
+              snap.docs.forEach(d => { map[d.id] = Number(d.data()?.price) || 0; });
+              setPlanPriceMap(map);
+            }, () => {})
+        );
+      } catch {}
 
     }).catch(() => setLoading(false));
 
@@ -942,6 +1036,105 @@ function DashboardTab({
           </div>
         </div>
       </div>
+
+      {/* Fees Pending (Fees Baaki) — 1-tap Call & WhatsApp */}
+      {(() => {
+        const nowDate = new Date();
+        const monthStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
+        const joinedThisMonth = rawMembers.filter(m => {
+          const j = m.joinedAt?.toDate ? m.joinedAt.toDate() : (m.joinedAt ? new Date(m.joinedAt) : null);
+          return j && !Number.isNaN(j.getTime()) && j.getTime() >= monthStart;
+        }).length;
+
+        const dueList = [];
+        let pendingTotal = 0;
+        rawMembers.forEach(m => {
+          if (m.status === 'deleted') return;
+          const end = m.membershipEndDate?.toDate ? m.membershipEndDate.toDate() : (m.membershipEndDate ? new Date(m.membershipEndDate) : null);
+          const daysLeft = end && !Number.isNaN(end.getTime()) ? Math.ceil((end - nowDate) / 86400000) : null;
+          const price = Number(m.membershipPlanPrice) || planPriceMap[m.membershipPlanId] || 0;
+          const isPending = m.membershipStatus === 'pending_payment';
+          const isDue = isPending || (daysLeft !== null && daysLeft <= 7);
+          if (!isDue) return;
+          pendingTotal += price;
+          const statusLabel = isPending
+            ? 'QR payment pending'
+            : daysLeft < 0
+            ? `${Math.abs(daysLeft)}d overdue`
+            : daysLeft === 0
+            ? 'Expires today'
+            : `Expires in ${daysLeft}d`;
+          dueList.push({ ...m, price, daysLeft, isPending, statusLabel });
+        });
+        dueList.sort((a, b) => (a.isPending === b.isPending ? (a.daysLeft ?? 99) - (b.daysLeft ?? 99) : a.isPending ? -1 : 1));
+
+        return (
+          <div className="msg-fadein-up msg-stagger-2" style={{ padding: '0 20px', marginBottom: 24 }}>
+            <div style={{
+              background: isDark ? 'rgba(26, 26, 26, 0.45)' : 'rgba(255, 255, 255, 0.55)',
+              backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)',
+              border: `1px solid ${dueList.length > 0 ? C.orange + '44' : (isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)')}`,
+              borderRadius: 20, padding: '16px 14px',
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: dueList.length ? 12 : 4, padding: '0 2px' }}>
+                <div>
+                  <div style={{ fontSize: 13, fontFamily: fb, fontWeight: 700, color: C.text }}>
+                    Fees Pending ({dueList.length})
+                  </div>
+                  <div style={{ fontSize: 11, fontFamily: fn, color: C.sub, marginTop: 2 }}>
+                    ₹{pendingTotal.toLocaleString('en-IN')} due · {joinedThisMonth} joined this month
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigateToMemberships ? navigateToMemberships(dueList.some(d => d.isPending) ? 'Pending' : 'Expiring Soon') : onNavigate('memberships')}
+                  style={{ background: 'none', border: 'none', color: C.accent, fontSize: 11, fontFamily: fb, fontWeight: 700, cursor: 'pointer', padding: 0 }}
+                >
+                  View All →
+                </button>
+              </div>
+              {dueList.length === 0 ? (
+                <div style={{ fontSize: 12, color: C.green, fontFamily: fn, padding: '6px 2px 2px' }}>All caught up — no pending renewals right now.</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {dueList.slice(0, 5).map(m => {
+                    const digits = String(m.phone || '').replace(/\D/g, '');
+                    const waPhone = digits.length === 10 ? `91${digits}` : digits;
+                    const waText = encodeURIComponent(
+                      `Hi ${m.name || 'there'}, your ${m.membershipPlanName || 'gym membership'} (₹${m.price.toLocaleString('en-IN')}) at ${gymName || 'our gym'} is ${m.statusLabel.toLowerCase()}. Please complete payment to stay active.`
+                    );
+                    return (
+                      <div key={m.id || m.uid} style={{
+                        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+                        padding: '10px 10px', borderRadius: 12,
+                        background: isDark ? 'rgba(0,0,0,0.28)' : 'rgba(255,255,255,0.7)',
+                        border: `1px solid ${m.isPending ? C.orange + '55' : C.border}`,
+                      }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontSize: 13, fontFamily: fb, fontWeight: 700, color: C.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {m.name || 'Member'}
+                          </div>
+                          <div style={{ fontSize: 11, fontFamily: fn, color: m.isPending ? C.orange : (m.daysLeft < 0 ? C.red : C.orange), marginTop: 1 }}>
+                            ₹{m.price.toLocaleString('en-IN')} · {m.statusLabel}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                          {digits.length >= 10 && (
+                            <>
+                              <a href={`tel:${digits}`} style={{ padding: '6px 10px', borderRadius: 8, background: C.green + '20', border: `1px solid ${C.green}44`, color: C.green, fontSize: 11, fontFamily: fb, fontWeight: 700, textDecoration: 'none' }}>Call</a>
+                              <a href={`https://wa.me/${waPhone}?text=${waText}`} target="_blank" rel="noopener noreferrer" style={{ padding: '6px 10px', borderRadius: 8, background: '#25D36622', border: '1px solid #25D36655', color: '#25D366', fontSize: 11, fontFamily: fb, fontWeight: 700, textDecoration: 'none' }}>WA</a>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Check-ins Chart — interactive with clickable data points */}
       <div className="msg-fadein-up msg-stagger-2" style={{ padding: '0 20px', marginBottom: 28 }}>

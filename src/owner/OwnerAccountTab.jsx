@@ -18,7 +18,34 @@ export default function OwnerAccountTab({ user, onLogout, onBack }) {
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  const [hasPin, setHasPin] = useState(() => { try { return Boolean(localStorage.getItem('msg_owner_pin_hash')); } catch { return false; } });
+  const [pinDraft, setPinDraft] = useState('');
+  const [pinMsg, setPinMsg] = useState('');
   const fileRef = useRef(null);
+
+  const handleSavePin = async () => {
+    if (!/^\d{4}$/.test(pinDraft)) { setPinMsg('Enter exactly 4 digits.'); return; }
+    try {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pinDraft));
+      const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+      localStorage.setItem('msg_owner_pin_hash', hex);
+      sessionStorage.setItem('msg_owner_pin_unlocked', '1');
+      setHasPin(true);
+      setPinDraft('');
+      setPinMsg('4-digit PIN enabled!');
+      setTimeout(() => setPinMsg(''), 2500);
+    } catch { setPinMsg('Could not save PIN.'); }
+  };
+
+  const handleRemovePin = () => {
+    try {
+      localStorage.removeItem('msg_owner_pin_hash');
+      sessionStorage.removeItem('msg_owner_pin_unlocked');
+    } catch {}
+    setHasPin(false);
+    setPinMsg('PIN lock removed.');
+    setTimeout(() => setPinMsg(''), 2500);
+  };
 
   const handleDeleteAccount = async () => {
     if (deleteConfirm !== 'DELETE' || deleteLoading) return;
@@ -148,6 +175,36 @@ export default function OwnerAccountTab({ user, onLogout, onBack }) {
               Gym Owner
             </div>
           </div>
+        </div>
+
+        {/* Optional 4-digit Owner Quick-Lock PIN */}
+        <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '20px', marginBottom: 20 }}>
+          <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 6 }}>
+            Dashboard PIN Lock
+          </div>
+          <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginBottom: 12 }}>
+            {hasPin ? '4-digit PIN is active on this device.' : 'Optional 4-digit PIN for shared front-desk phones.'}
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              type="password"
+              inputMode="numeric"
+              maxLength={4}
+              value={pinDraft}
+              onChange={e => setPinDraft(e.target.value.replace(/\D/g, '').slice(0, 4))}
+              placeholder="4-digit PIN"
+              style={{ flex: 1, boxSizing: 'border-box', background: C.bg, border: `1px solid ${C.border}`, borderRadius: 12, padding: '11px 14px', color: C.text, fontSize: 15, fontFamily: fb, letterSpacing: '0.3em', outline: 'none' }}
+            />
+            <button type="button" onClick={handleSavePin} style={{ padding: '11px 16px', borderRadius: 12, background: C.accent, border: 'none', color: '#111', fontFamily: fb, fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>
+              {hasPin ? 'Update' : 'Set PIN'}
+            </button>
+            {hasPin && (
+              <button type="button" onClick={handleRemovePin} style={{ padding: '11px 12px', borderRadius: 12, background: C.bg, border: `1px solid ${C.border}`, color: C.red, fontFamily: fb, fontWeight: 700, fontSize: 12, cursor: 'pointer' }}>
+                Off
+              </button>
+            )}
+          </div>
+          {pinMsg && <div style={{ marginTop: 8, fontSize: 12, color: C.accent, fontFamily: fn }}>{pinMsg}</div>}
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>

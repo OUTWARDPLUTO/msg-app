@@ -262,7 +262,7 @@ function PlanForm({ gymId, initial, onSave, onClose }) {
 }
 
 // ─── Members Membership View ──────────────────────────────────────────────────
-const STATUS_FILTER = ['All', 'Live', 'Expiring Soon', 'Expired', 'No Plan'];
+const STATUS_FILTER = ['All', 'Pending', 'Live', 'Expiring Soon', 'Expired', 'No Plan'];
 
 function MembersView({ gymId, initialFilter }) {
   const [members, setMembers] = useState([]);
@@ -324,7 +324,55 @@ function MembersView({ gymId, initialFilter }) {
     setLoading(false);
   }
 
+  const handleConfirmPendingPaid = async (m) => {
+    setRemindStatus(prev => ({ ...prev, [m.uid]: { busy: true, text: '', tone: C.sub } }));
+    try {
+      const db = await getFBFirestore();
+      const plan = planMap[m.membershipPlanId];
+      const amount = Number(plan?.price || m.membershipPlanPrice || 0);
+      const days = Number(plan?.durationDays) || 30;
+      const nowMs = Date.now();
+      const existingEnd = m.membershipEndDate?.toDate ? m.membershipEndDate.toDate() : (m.membershipEndDate ? new Date(m.membershipEndDate) : null);
+      const newEnd = (existingEnd && existingEnd.getTime() > nowMs) ? existingEnd : new Date(nowMs + days * 86400000);
+      const today = new Date().toISOString().split('T')[0];
+
+      await db.doc(`members/${m.id}`).update({
+        membershipStatus: 'active',
+        membershipEndDate: newEnd,
+        updatedAt: serverTimestamp(),
+      });
+      if (amount > 0) {
+        await db.collection(`gyms/${gymId}/payments`).add({
+          gymId,
+          memberUid: m.uid,
+          memberName: m.name || 'Member',
+          planId: m.membershipPlanId || '',
+          planName: m.membershipPlanName || plan?.name || 'Membership',
+          amount,
+          method: 'QR / UPI',
+          date: today,
+          createdAt: serverTimestamp(),
+        });
+      }
+      setMembers(prev => prev.map(x => x.id === m.id ? { ...x, membershipStatus: 'active', membershipEndDate: newEnd } : x));
+      setRemindStatus(prev => ({ ...prev, [m.uid]: { busy: false, text: 'Confirmed & activated!', tone: C.green } }));
+      if (m.uid && !m.uid.startsWith('walkin_') && !m.uid.startsWith('imported_')) {
+        getAuthToken().then(token => {
+          if (!token) return;
+          fetch(`${API_URL}/api/notifications/membership-reminder`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ gymId, memberUid: m.uid, type: 'assigned', planName: m.membershipPlanName || plan?.name || 'Membership' }),
+          }).catch(() => {});
+        }).catch(() => {});
+      }
+    } catch (e) {
+      setRemindStatus(prev => ({ ...prev, [m.uid]: { busy: false, text: e?.message || 'Confirm failed', tone: C.red } }));
+    }
+  };
+
   function getMembershipStatus(m) {
+    if (m.membershipStatus === 'pending_payment') return 'pending';
     if (!m.membershipEndDate) return 'no-plan';
     const end = m.membershipEndDate?.toDate ? m.membershipEndDate.toDate() : new Date(m.membershipEndDate);
     const now = new Date();
@@ -341,6 +389,7 @@ function MembersView({ gymId, initialFilter }) {
   }
 
   const STATUS_CFG = {
+    'pending': { label: 'PENDING', color: C.blue },
     'live': { label: 'LIVE', color: C.green },
     'expiring': { label: 'EXPIRING', color: C.orange },
     'expired': { label: 'EXPIRED', color: C.red },
@@ -350,6 +399,7 @@ function MembersView({ gymId, initialFilter }) {
   const filtered = members.filter(m => {
     const s = getMembershipStatus(m);
     if (filter === 'All') return true;
+    if (filter === 'Pending') return s === 'pending';
     if (filter === 'Live') return s === 'live';
     if (filter === 'Expiring Soon') return s === 'expiring';
     if (filter === 'Expired') return s === 'expired';
@@ -419,21 +469,35 @@ function MembersView({ gymId, initialFilter }) {
                   </div>
                 </div>
                 <div style={{ height: 1, background: C.border, margin: '0 -16px 12px' }}></div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button onClick={() => setAssignModal(m)} style={{
-                    flex: 1, fontSize: 14, color: C.text, background: C.bg, border: `1px solid ${C.border}`,
-                    borderRadius: 12, padding: '12px', cursor: 'pointer', fontFamily: fb, fontWeight: 600, transition: 'all 0.2s ease',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
-                  }}>
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="20" y1="8" x2="20" y2="14"></line><line x1="23" y1="11" x2="17" y2="11"></line></svg>
-                    Assign Plan
-                  </button>
-                  {(status === 'expiring' || status === 'expired') && m.uid && !m.uid.startsWith('imported_') && (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {status === 'pending' ? (
+                    <button
+                      disabled={remindStatus[m.uid]?.busy}
+                      onClick={() => handleConfirmPendingPaid(m)}
+                      style={{
+                        flex: 1, fontSize: 13, color: '#111', background: C.green, border: 'none',
+                        borderRadius: 12, padding: '12px', cursor: remindStatus[m.uid]?.busy ? 'wait' : 'pointer',
+                        fontFamily: fb, fontWeight: 800,
+                      }}
+                    >
+                      {remindStatus[m.uid]?.busy ? 'Confirming…' : 'Confirm Paid & Activate'}
+                    </button>
+                  ) : (
+                    <button onClick={() => setAssignModal(m)} style={{
+                      flex: 1, fontSize: 14, color: C.text, background: C.bg, border: `1px solid ${C.border}`,
+                      borderRadius: 12, padding: '12px', cursor: 'pointer', fontFamily: fb, fontWeight: 600, transition: 'all 0.2s ease',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
+                    }}>
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="20" y1="8" x2="20" y2="14"></line><line x1="23" y1="11" x2="17" y2="11"></line></svg>
+                      Assign Plan
+                    </button>
+                  )}
+                  {(status === 'expiring' || status === 'expired') && m.uid && !m.uid.startsWith('imported_') && !m.uid.startsWith('walkin_') && (
                     <button
                       disabled={remindStatus[m.uid]?.busy}
                       onClick={() => handleSendReminder(m, status)}
                       style={{
-                        padding: '12px 16px', fontSize: 13, fontFamily: fb, fontWeight: 700,
+                        padding: '12px 14px', fontSize: 13, fontFamily: fb, fontWeight: 700,
                         background: cfg.color + '1A', border: `1px solid ${cfg.color}55`,
                         borderRadius: 12, color: cfg.color, cursor: remindStatus[m.uid]?.busy ? 'wait' : 'pointer',
                         whiteSpace: 'nowrap',
@@ -442,6 +506,21 @@ function MembersView({ gymId, initialFilter }) {
                       {remindStatus[m.uid]?.busy ? 'Sending…' : 'Remind'}
                     </button>
                   )}
+                  {(status === 'pending' || status === 'expiring' || status === 'expired') && (() => {
+                    const digits = String(m.phone || '').replace(/\D/g, '');
+                    if (digits.length < 10) return null;
+                    const waPhone = digits.length === 10 ? `91${digits}` : digits;
+                    const amt = Number(m.membershipPlanPrice || planMap[m.membershipPlanId]?.price || 0);
+                    const waMsg = encodeURIComponent(
+                      `Hi ${m.name || 'there'}, update regarding your ${planName || 'membership'} (₹${amt.toLocaleString('en-IN')}).`
+                    );
+                    return (
+                      <>
+                        <a href={`tel:${digits}`} style={{ padding: '12px 12px', borderRadius: 12, background: C.green + '20', border: `1px solid ${C.green}44`, color: C.green, fontSize: 12, fontFamily: fb, fontWeight: 700, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}>Call</a>
+                        <a href={`https://wa.me/${waPhone}?text=${waMsg}`} target="_blank" rel="noopener noreferrer" style={{ padding: '12px 12px', borderRadius: 12, background: '#25D36622', border: '1px solid #25D36655', color: '#25D366', fontSize: 12, fontFamily: fb, fontWeight: 700, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}>WA</a>
+                      </>
+                    );
+                  })()}
                 </div>
                 {remindStatus[m.uid]?.text && (
                   <div style={{ marginTop: 8, fontSize: 11, fontFamily: fn, fontWeight: 600, color: remindStatus[m.uid].tone, textAlign: 'right' }}>

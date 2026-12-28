@@ -833,3 +833,231 @@ test('POST /api/cron/run requires CRON_SECRET, handles expiry/reminders/schedule
     assert.equal(sentMessages.length, countAfterFirst);
   });
 });
+
+// ─── WhatsApp Integration, Walk-in QR, Owner Bot, Payment Link & Win-Back ────
+test('Walk-in QR flow registers pending_payment member and notifies owner with name, amount, and plan', async () => {
+  nowMs = MORNING_IST_MS;
+  await db.doc(`gyms/${GYM_ID}`).set({
+    name: 'Iron Pulse Fitness', ownerUid: OWNER_UID, plan: 'monthly', gymCode: 'IRON99',
+    settings: { ownerWhatsAppPhone: '9876543210', upiId: 'ironpulse@upi' },
+  });
+  await db.doc(`gymCodes/IRON99`).set({ gymId: GYM_ID, name: 'Iron Pulse Fitness' });
+  await db.doc(`gyms/${GYM_ID}/membership_plans/plan_m1`).set({
+    name: 'Monthly Gold', price: 1500, durationDays: 30, isActive: true,
+  });
+  await db.doc(`users/${OWNER_UID}/devices/owner_dev`).set({
+    fcmToken: 'tok_owner', notificationsEnabled: true, installationId: 'owner_dev',
+  });
+
+  const waCalls = [];
+  const sentPushes = [];
+  const fakeMessaging = { async send(m) { sentPushes.push(m); return 'msg_ok'; } };
+  const fetchFn = async (url, opts) => {
+    if (url.includes('graph.facebook.com')) {
+      waCalls.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ messages: [{ id: 'wamid.1' }] }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+
+  await withServer(defaultDeps({
+    messaging: fakeMessaging,
+    fetchFn,
+    env: { ...defaultDeps().env, WA_PHONE_NUMBER_ID: '12345', WA_ACCESS_TOKEN: 'wa_tok' },
+  }), async (base) => {
+    // Public lookup
+    const gRes = await fetch(`${base}/api/public/gym/iron99`);
+    assert.equal(gRes.status, 200);
+    const gData = await gRes.json();
+    assert.equal(gData.plans[0].price, 1500);
+    assert.equal(gData.upiId, 'ironpulse@upi');
+
+    // Walk-in register
+    const rReg = await fetch(`${base}/api/public/walkin-register`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'IRON99', name: 'Rahul Sharma', phone: '9988776655', planId: 'plan_m1', startDate: '2026-12-28' }),
+    });
+    assert.equal(rReg.status, 200);
+    const reg = await rReg.json();
+    assert.equal(reg.amount, 1500);
+    assert.equal(reg.planName, 'Monthly Gold');
+    assert.ok(reg.ownerWhatsAppLink.includes('wa.me/919876543210'));
+    assert.equal((await db.doc(`members/${reg.memberDocId}`).get()).data().membershipStatus, 'pending_payment');
+    // Welcome WA message went to member
+    assert.equal(waCalls.length, 1);
+    assert.equal(waCalls[0].to, '919988776655');
+
+    // Bad receiptToken rejected
+    assert.equal((await fetch(`${base}/api/public/walkin-paid-notify`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gymId: GYM_ID, memberDocId: reg.memberDocId, receiptToken: 'wrong' }),
+    })).status, 403);
+
+    // Valid paid notify sends WhatsApp + FCM to owner with Name, Amount, Plan
+    const rPaid = await fetch(`${base}/api/public/walkin-paid-notify`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gymId: GYM_ID, memberDocId: reg.memberDocId, receiptToken: reg.receiptToken, paymentRef: 'UTR123456' }),
+    });
+    assert.equal(rPaid.status, 200);
+    const paidRes = await rPaid.json();
+    assert.equal(paidRes.ownerNotifiedWhatsApp, true);
+    assert.equal(paidRes.ownerNotifiedPush, true);
+    assert.equal(waCalls.length, 2);
+    assert.equal(waCalls[1].to, '919876543210');
+    assert.ok(waCalls[1].text.body.includes('Rahul Sharma'));
+    assert.ok(waCalls[1].text.body.includes('1,500'));
+    assert.ok(waCalls[1].text.body.includes('Monthly Gold'));
+    assert.equal(sentPushes.length, 1);
+
+    // Duplicate notify is idempotent
+    const rDup = await fetch(`${base}/api/public/walkin-paid-notify`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gymId: GYM_ID, memberDocId: reg.memberDocId, receiptToken: reg.receiptToken }),
+    });
+    assert.equal((await rDup.json()).duplicate, true);
+    assert.equal(waCalls.length, 2);
+  });
+});
+
+test('WhatsApp Bot webhook verifies token/HMAC, handles report, paid <name>, and duplicate disambiguation', async () => {
+  nowMs = MORNING_IST_MS;
+  await db.doc(`gyms/${GYM_ID}`).set({
+    name: 'Iron Pulse', ownerUid: OWNER_UID, plan: 'monthly', gymCode: 'IRON99',
+    settings: { ownerWhatsAppPhone: '919876543210' },
+  });
+  await db.doc(`gyms/${GYM_ID}/membership_plans/plan_m1`).set({ name: 'Monthly Gold', price: 1500, durationDays: 30, isActive: true });
+  await db.doc(`members/${GYM_ID}_rahul1`).set({
+    uid: 'rahul1', gymId: GYM_ID, name: 'Rahul Sharma', phone: '919988770001', status: 'active',
+    membershipStatus: 'pending_payment', membershipPlanId: 'plan_m1', membershipPlanName: 'Monthly Gold', membershipPlanPrice: 1500,
+    membershipEndDate: new Date(MORNING_IST_MS + 30 * DAY_MS), joinedAt: new Date(MORNING_IST_MS),
+  });
+  await db.doc(`members/${GYM_ID}_rahul2`).set({
+    uid: 'rahul2', gymId: GYM_ID, name: 'Rahul Verma', phone: '919988770002', status: 'active',
+    membershipStatus: 'expired', membershipPlanId: 'plan_m1', membershipPlanName: 'Monthly Gold', membershipPlanPrice: 1500,
+    membershipEndDate: new Date(MORNING_IST_MS - 2 * DAY_MS),
+  });
+
+  const waCalls = [];
+  const fetchFn = async (url, opts) => {
+    if (url.includes('graph.facebook.com')) {
+      waCalls.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({}) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  const WA_APP_SECRET = 'wa_secret_test';
+  const sendWebhook = async (base, from, bodyText, secret = WA_APP_SECRET) => {
+    const raw = JSON.stringify({ entry: [{ changes: [{ value: { messages: [{ type: 'text', from, text: { body: bodyText } }] } }] }] });
+    const sig = 'sha256=' + sign(secret, raw);
+    return fetch(`${base}/api/whatsapp/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sig },
+      body: raw,
+    });
+  };
+
+  await withServer(defaultDeps({
+    fetchFn,
+    env: { ...defaultDeps().env, WA_VERIFY_TOKEN: 'verify_123', WA_APP_SECRET, WA_PHONE_NUMBER_ID: '12345', WA_ACCESS_TOKEN: 'wa_tok' },
+  }), async (base) => {
+    // Verification handshake
+    const vOk = await fetch(`${base}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=verify_123&hub.challenge=CHAL99`);
+    assert.equal(vOk.status, 200);
+    assert.equal(await vOk.text(), 'CHAL99');
+    assert.equal((await fetch(`${base}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=bad&hub.challenge=X`)).status, 403);
+
+    // Bad HMAC rejected
+    assert.equal((await sendWebhook(base, '919876543210', 'report', 'wrong')).status, 400);
+
+    // Non-owner ignored
+    await sendWebhook(base, '911111111111', 'report');
+    assert.equal(waCalls.length, 0);
+
+    // Owner "report" command
+    await sendWebhook(base, '919876543210', 'report');
+    assert.equal(waCalls.length, 1);
+    assert.ok(waCalls[0].text.body.includes('Fees pending: 2'));
+    assert.ok(waCalls[0].text.body.includes('3,000'));
+
+    // Duplicate match disambiguation
+    await sendWebhook(base, '919876543210', 'paid Rahul');
+    assert.equal(waCalls.length, 2);
+    assert.ok(waCalls[1].text.body.includes('Multiple members match'));
+
+    // Unique match renews & records cash payment & notifies member
+    await sendWebhook(base, '919876543210', 'paid Rahul Sharma');
+    assert.equal((await db.doc(`members/${GYM_ID}_rahul1`).get()).data().membershipStatus, 'active');
+    assert.ok(waCalls.some(w => w.to === '919876543210' && w.text.body.includes('cash payment')));
+    assert.ok(waCalls.some(w => w.to === '919988770001' && w.text.body.includes('Payment Received')));
+  });
+});
+
+test('Razorpay payment_link.paid auto-renews member and notifies owner; cron sends +3d win-back reminder', async () => {
+  nowMs = MORNING_IST_MS;
+  await db.doc(`gyms/${GYM_ID}`).set({
+    name: 'Iron Pulse', ownerUid: OWNER_UID, plan: 'monthly', gymCode: 'IRON99',
+    settings: { ownerWhatsAppPhone: '919876543210' },
+  });
+  await db.doc(`gyms/${GYM_ID}/membership_plans/plan_m1`).set({ name: 'Monthly Gold', price: 1500, durationDays: 30, isActive: true });
+  await db.doc(`members/${GYM_ID}_mem_pl`).set({
+    uid: 'mem_pl', gymId: GYM_ID, name: 'Ananya', phone: '919900112233', status: 'active',
+    membershipStatus: 'expired', membershipPlanId: 'plan_m1', membershipPlanName: 'Monthly Gold', membershipPlanPrice: 1500,
+    membershipEndDate: new Date(MORNING_IST_MS - 3 * DAY_MS), // -3d => win-back eligible
+  });
+  await db.doc('users/mem_pl').set({ uid: 'mem_pl', gymId: GYM_ID, role: 'member', lastActiveAt: new Date(MORNING_IST_MS - 1 * DAY_MS) });
+  await db.doc('users/mem_pl/devices/d1').set({ fcmToken: 'tok_ananya', notificationsEnabled: true, installationId: 'd1' });
+
+  const waCalls = [];
+  const sentPushes = [];
+  const fakeMessaging = { async send(m) { sentPushes.push(m); return 'ok'; } };
+  const fetchFn = async (url, opts) => {
+    if (url.includes('graph.facebook.com')) {
+      waCalls.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({}) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+
+  await withServer(defaultDeps({
+    messaging: fakeMessaging,
+    fetchFn,
+    env: { ...defaultDeps().env, CRON_SECRET: 'cron_s', WA_PHONE_NUMBER_ID: '12345', WA_ACCESS_TOKEN: 'wa_tok' },
+  }), async (base) => {
+    // 1. Cron sends +3d win-back reminder via both FCM and WhatsApp
+    const cr = await fetch(`${base}/api/cron/run`, { method: 'POST', headers: { Authorization: 'Bearer cron_s' } });
+    const cs = await cr.json();
+    assert.equal(cs.winbackRemindersSent, 1);
+    assert.ok(waCalls.some(w => w.to === '919900112233' && w.text.body.includes('Plan expired')));
+
+    // 2. payment_link.paid webhook auto-renews member & notifies owner
+    const plPayload = JSON.stringify({
+      event: 'payment_link.paid',
+      payload: {
+        payment_link: {
+          entity: {
+            id: 'plink_test_001',
+            amount_paid: 150000,
+            notes: { kind: 'member_renewal', gymId: GYM_ID, memberDocId: `${GYM_ID}_mem_pl`, planId: 'plan_m1', planName: 'Monthly Gold' },
+          },
+        },
+      },
+    });
+    const wh = await fetch(`${base}/api/razorpay-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': sign(WEBHOOK_SECRET, plPayload) },
+      body: plPayload,
+    });
+    assert.equal(wh.status, 200);
+    assert.equal((await db.doc(`members/${GYM_ID}_mem_pl`).get()).data().membershipStatus, 'active');
+    assert.ok(waCalls.some(w => w.to === '919876543210' && w.text.body.includes('Ananya') && w.text.body.includes('1,500') && w.text.body.includes('Monthly Gold')));
+
+    // Replay is idempotent
+    const waCount = waCalls.length;
+    await fetch(`${base}/api/razorpay-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Razorpay-Signature': sign(WEBHOOK_SECRET, plPayload) },
+      body: plPayload,
+    });
+    assert.equal(waCalls.length, waCount);
+  });
+});

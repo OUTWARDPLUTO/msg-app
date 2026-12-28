@@ -30,12 +30,17 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   const [useStaticQr, setUseStaticQr] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [showPrintView, setShowPrintView] = useState(false);
+  const [ownerWhatsAppPhone, setOwnerWhatsAppPhone] = useState('');
+  const [upiId, setUpiId] = useState('');
+  const [copiedJoinLink, setCopiedJoinLink] = useState(false);
+  const [showWalkInPrint, setShowWalkInPrint] = useState(false);
 
   const handleSave = async () => {
     setLoading(true);
     try {
       const db = await getFBFirestore();
       const newName = name.trim() || gymName;
+      const cleanWa = ownerWhatsAppPhone.replace(/\D/g, '');
       await db.doc(`gyms/${gymId}`).update({
         name: newName,
         'settings.inactivityThresholdDays': threshold,
@@ -44,6 +49,8 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
         'settings.longitude': longitude ? parseFloat(longitude) : null,
         'settings.useQr': useQr,
         'settings.useStaticQr': useStaticQr,
+        'settings.ownerWhatsAppPhone': cleanWa,
+        'settings.upiId': upiId.trim(),
       });
       localStorage.setItem('msg_gym_name', newName);
       window.dispatchEvent(new CustomEvent('msg_gym_name_changed', { detail: newName }));
@@ -162,6 +169,8 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
         setLongitude(s.longitude !== undefined && s.longitude !== null ? String(s.longitude) : '');
         setUseQr(s.useQr || false);
         setUseStaticQr(s.useStaticQr || false);
+        setOwnerWhatsAppPhone(s.ownerWhatsAppPhone || '');
+        setUpiId(s.upiId || '');
       }
 
       if (ownerUid) {
@@ -449,6 +458,80 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           )}
         </div>
 
+        {/* WhatsApp & Walk-in Counter QR Card */}
+        <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '20px', marginBottom: 20 }}>
+          <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 14 }}>
+            WhatsApp & Walk-in Counter QR
+          </div>
+          <div style={{ marginBottom: 14 }}>
+            <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginBottom: 6 }}>Owner WhatsApp Number (receives QR payment alerts & unlocks bot commands: <strong>paid &lt;name&gt;</strong>, <strong>report</strong>)</div>
+            <input
+              type="tel"
+              value={ownerWhatsAppPhone}
+              onChange={e => setOwnerWhatsAppPhone(e.target.value.replace(/[^0-9+]/g, ''))}
+              placeholder="e.g. 9876543210"
+              style={{
+                width: '100%', boxSizing: 'border-box', background: C.bg,
+                border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 14px',
+                color: C.text, fontSize: 14, fontFamily: fn, outline: 'none',
+              }}
+            />
+          </div>
+          <div style={{ marginBottom: 16 }}>
+            <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginBottom: 6 }}>Gym UPI ID (optional — shows scannable UPI QR on walk-in form)</div>
+            <input
+              value={upiId}
+              onChange={e => setUpiId(e.target.value)}
+              placeholder="e.g. yourgym@upi"
+              style={{
+                width: '100%', boxSizing: 'border-box', background: C.bg,
+                border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 14px',
+                color: C.text, fontSize: 14, fontFamily: fn, outline: 'none',
+              }}
+            />
+          </div>
+          {code && code !== '—' && (() => {
+            const origin = typeof window !== 'undefined' && window.location.origin.startsWith('http')
+              ? window.location.origin
+              : 'https://msg-app-mu.vercel.app';
+            const joinUrl = `${origin}/join/${code}`;
+            return (
+              <div style={{ background: C.bg, borderRadius: 14, padding: 16, textAlign: 'center', border: `1px solid ${C.border}` }}>
+                <div style={{ fontSize: 12, fontFamily: fb, fontWeight: 700, color: C.text, marginBottom: 4 }}>Counter Join & Pay QR</div>
+                <div style={{ fontSize: 11, color: C.sub, fontFamily: fn, marginBottom: 12 }}>New members scan with their phone camera (no app required).</div>
+                <div style={{ background: '#fff', padding: 10, borderRadius: 12, display: 'inline-block', marginBottom: 12 }}>
+                  <img
+                    src={`https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(joinUrl)}`}
+                    alt="Walk-in Join QR"
+                    style={{ width: 140, height: 140, display: 'block' }}
+                  />
+                </div>
+                <div style={{ fontSize: 11, color: C.muted, wordBreak: 'break-all', marginBottom: 12 }}>{joinUrl}</div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(joinUrl).catch(() => {});
+                      setCopiedJoinLink(true);
+                      setTimeout(() => setCopiedJoinLink(false), 2000);
+                    }}
+                    style={{ flex: 1, padding: '10px', borderRadius: 10, background: C.s2, border: `1px solid ${C.border}`, color: copiedJoinLink ? C.green : C.text, fontFamily: fb, fontWeight: 600, fontSize: 12, cursor: 'pointer' }}
+                  >
+                    {copiedJoinLink ? 'Link Copied!' : 'Copy Join Link'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowWalkInPrint(true)}
+                    style={{ flex: 1, padding: '10px', borderRadius: 10, background: C.accent, border: 'none', color: '#111', fontFamily: fb, fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
+                  >
+                    Print Counter QR
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+
         <button onClick={handleSave} disabled={loading} style={{
           width: '100%', padding: '16px', background: saved ? C.green : C.text,
           border: 'none', borderRadius: 16, color: C.bg, fontFamily: fb, fontWeight: 700,
@@ -484,6 +567,30 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
       )}
 
       {/* Fullscreen Print View Overlay */}
+      {/* Fullscreen Print View Overlay */}
+      {showWalkInPrint && code && code !== '—' && (() => {
+        const origin = typeof window !== 'undefined' && window.location.origin.startsWith('http')
+          ? window.location.origin
+          : 'https://msg-app-mu.vercel.app';
+        const joinUrl = `${origin}/join/${code}`;
+        return (
+          <div style={{ position: 'fixed', inset: 0, zIndex: 9999, background: '#fff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif', padding: 24 }}>
+            <h2 style={{ color: '#111', marginBottom: 6 }}>{name || gymName}</h2>
+            <p style={{ color: '#555', fontSize: 15, marginBottom: 20 }}>New Member? Scan to Join & Pay</p>
+            <img src={`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(joinUrl)}`} style={{ width: 280, height: 280 }} alt="Walk-in QR" />
+            <p style={{ marginTop: 18, fontSize: 13, color: '#666' }}>{joinUrl}</p>
+            <div style={{ display: 'flex', gap: 12, marginTop: 32 }}>
+              <button onClick={() => setShowWalkInPrint(false)} style={{ padding: '12px 22px', borderRadius: 12, background: '#111', color: '#fff', border: 'none', cursor: 'pointer', fontWeight: 'bold', fontSize: 14 }}>
+                ← Close
+              </button>
+              <button onClick={() => window.print()} style={{ padding: '12px 22px', borderRadius: 12, background: '#E53935', color: '#fff', border: 'none', cursor: 'pointer', fontWeight: 'bold', fontSize: 14 }}>
+                Print
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {showPrintView && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 9999, background: '#fff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif' }}>
           <h2 style={{ color: '#111', marginBottom: 20 }}>{name || gymName} Attendance QR Code</h2>
