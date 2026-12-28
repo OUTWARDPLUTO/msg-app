@@ -872,13 +872,56 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
     const text = String(textRaw || '').trim();
     if (!fromPhone || !text) return;
 
+    const lower = text.toLowerCase();
+
+    // WhatsApp Opt-Out / Opt-In compliance (checked before owner-only commands)
+    if (/^(stop|unsubscribe|opt\s*out)$/.test(lower)) {
+      const membersSnap = await db.collection('members').get();
+      let updated = 0;
+      const ts = new Date(now());
+      for (const d of membersSnap.docs) {
+        const m = d.data();
+        if (m.status === 'deleted') continue;
+        if (normalizePhone(m.phone) === fromPhone) {
+          await db.doc(`members/${d.id}`).update({ whatsappOptIn: false, whatsappOptOutAt: ts }).catch(() => {});
+          updated += 1;
+        }
+      }
+      if (updated > 0) {
+        await sendWhatsAppText({
+          to: fromPhone,
+          text: 'You have been unsubscribed from WhatsApp renewal reminders. Reply START anytime to re-enable.',
+        });
+      }
+      return;
+    }
+
+    if (/^(start|subscribe|opt\s*in)$/.test(lower)) {
+      const membersSnap = await db.collection('members').get();
+      let updated = 0;
+      for (const d of membersSnap.docs) {
+        const m = d.data();
+        if (m.status === 'deleted') continue;
+        if (normalizePhone(m.phone) === fromPhone) {
+          await db.doc(`members/${d.id}`).update({ whatsappOptIn: true }).catch(() => {});
+          updated += 1;
+        }
+      }
+      if (updated > 0) {
+        await sendWhatsAppText({
+          to: fromPhone,
+          text: 'WhatsApp membership reminders have been re-enabled.',
+        });
+      }
+      return;
+    }
+
     const gymsSnap = await db.collection('gyms').get();
     const matchedGym = gymsSnap.docs.find(d => normalizePhone(d.data()?.settings?.ownerWhatsAppPhone) === fromPhone);
     if (!matchedGym) return; // Ignore non-owner numbers silently
 
     const gymId = matchedGym.id;
     const gym = matchedGym.data() || {};
-    const lower = text.toLowerCase();
     const nowMs = now();
     const today = new Date(nowMs).toISOString().slice(0, 10);
 
@@ -993,6 +1036,549 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
     }
   }
 
+  // ── Google Form Webhook, Linked CSV Sync & Master CSV Export Helpers ─────
+  function parseCsvRows(csvText) {
+    const text = String(csvText || '').replace(/^\uFEFF/, '');
+    const records = [];
+    let row = [];
+    let field = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') {
+            field += '"';
+            i += 1;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        row.push(field);
+        field = '';
+      } else if (ch === '\r') {
+        if (text[i + 1] === '\n') i += 1;
+        row.push(field);
+        field = '';
+        if (row.some(c => c.trim() !== '')) records.push(row);
+        row = [];
+      } else if (ch === '\n') {
+        row.push(field);
+        field = '';
+        if (row.some(c => c.trim() !== '')) records.push(row);
+        row = [];
+      } else {
+        field += ch;
+      }
+    }
+    row.push(field);
+    if (row.some(c => c.trim() !== '')) records.push(row);
+
+    if (records.length === 0) return { headers: [], rows: [] };
+    const headers = records[0].map(h => String(h || '').trim());
+    const rows = records.slice(1).map(cells => {
+      const obj = {};
+      headers.forEach((h, idx) => {
+        if (h) obj[h] = cells[idx] !== undefined ? String(cells[idx]).trim() : '';
+      });
+      return obj;
+    });
+    return { headers, rows };
+  }
+
+  function escapeCsvCell(val) {
+    let s = val === null || val === undefined ? '' : String(val);
+    const trimmedStart = s.trimStart();
+    if (trimmedStart && /^[=+\-@\t\r]/.test(trimmedStart)) {
+      s = `'${s}`;
+    } else if (/^[\t\r]/.test(s)) {
+      s = `'${s}`;
+    }
+    if (/[",\n\r]/.test(s)) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  }
+
+  function isSafePublicCsvUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return false;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.length > 1000) return false;
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host) return false;
+    if (
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^127\./.test(host) ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^\[?(::1|fc|fd|fe80)/i.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function parseFlexibleDate(raw, fallbackMs = now()) {
+    if (!raw) return new Date(fallbackMs);
+    if (raw instanceof Date && !Number.isNaN(raw.getTime())) return raw;
+    const s = String(raw).trim();
+    if (!s) return new Date(fallbackMs);
+    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+    if (isoMatch) {
+      const d = new Date(`${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}T00:00:00.000Z`);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+    const dmyMatch = /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/.exec(s);
+    if (dmyMatch) {
+      const dd = dmyMatch[1].padStart(2, '0');
+      const mm = dmyMatch[2].padStart(2, '0');
+      const yyyy = dmyMatch[3];
+      const d = new Date(`${yyyy}-${mm}-${dd}T00:00:00.000Z`);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+    const parsed = new Date(s);
+    return Number.isNaN(parsed.getTime()) ? new Date(fallbackMs) : parsed;
+  }
+
+  function matchPlanByName(plans, rawPlan) {
+    if (!Array.isArray(plans) || plans.length === 0) return null;
+    const q = String(rawPlan || '').trim().toLowerCase();
+    if (!q) return plans[0];
+    const exact = plans.find(p => String(p.name || '').trim().toLowerCase() === q);
+    if (exact) return exact;
+    const starts = plans.find(p => {
+      const pn = String(p.name || '').trim().toLowerCase();
+      return pn && (q.startsWith(pn) || pn.startsWith(q));
+    });
+    if (starts) return starts;
+    const sub = plans.find(p => {
+      const pn = String(p.name || '').trim().toLowerCase();
+      return pn && (q.includes(pn) || pn.includes(q));
+    });
+    return sub || plans[0];
+  }
+
+  function generateNextMemberCode(gym, existingMembers) {
+    const prefix = String(gym?.gymCode || gym?.name || 'MSG')
+      .replace(/[^A-Za-z0-9]/g, '')
+      .slice(0, 3)
+      .toUpperCase() || 'MSG';
+    let maxNum = 0;
+    const re = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+    for (const m of (existingMembers || [])) {
+      const code = String(m?.memberCode || '').trim();
+      const match = re.exec(code) || /-(\d+)$/.exec(code);
+      if (match) {
+        const n = parseInt(match[1], 10);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+    return `${prefix}-${String(maxNum + 1).padStart(3, '0')}`;
+  }
+
+  function parseBooleanOptIn(raw, defaultVal = true) {
+    if (raw === undefined || raw === null || raw === '') return defaultVal;
+    if (typeof raw === 'boolean') return raw;
+    const s = String(raw).trim().toLowerCase();
+    if (['no', 'false', '0', 'off', 'n', 'decline', 'declined', 'stop', 'opt out'].includes(s)) return false;
+    if (['yes', 'true', '1', 'on', 'y', 'agree', 'agreed', 'accept', 'accepted', 'start', 'opt in'].includes(s)) return true;
+    return defaultVal;
+  }
+
+  function parseBooleanPaid(raw) {
+    if (raw === true) return true;
+    const s = String(raw || '').trim().toLowerCase();
+    return ['paid', 'yes', 'true', '1', 'active', 'confirmed', 'done', 'received'].includes(s);
+  }
+
+  async function upsertGymFormMember({ gymId, gym, plans, existingMembers, payload, source }) {
+    const cleanName = String(payload?.name || '').trim().slice(0, 100);
+    const cleanPhone = normalizePhone(payload?.phone);
+    const rawEmail = String(payload?.email || '').trim().toLowerCase();
+    const cleanEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) ? rawEmail : '';
+
+    if (cleanName.length < 2) return { created: false, skipped: true, reason: 'invalid_name' };
+    if (!cleanPhone && !cleanEmail) return { created: false, skipped: true, reason: 'missing_contact' };
+
+    const existing = (existingMembers || []).find(m => {
+      if (m.status === 'deleted') return false;
+      if (cleanPhone && normalizePhone(m.phone) === cleanPhone) return true;
+      if (cleanEmail && String(m.email || '').trim().toLowerCase() === cleanEmail) return true;
+      return false;
+    });
+
+    if (existing) {
+      return {
+        created: false,
+        duplicate: true,
+        memberDocId: existing.id,
+        memberCode: existing.memberCode || '',
+      };
+    }
+
+    const matchedPlan = matchPlanByName(plans, payload?.plan);
+    const planId = matchedPlan?.id || '';
+    const planName = matchedPlan?.name || (String(payload?.plan || '').trim().slice(0, 60) || 'Membership');
+    const amount = Number(matchedPlan?.price) || 0;
+    const durationDays = Number(matchedPlan?.durationDays) > 0 ? Number(matchedPlan.durationDays) : 30;
+    const startObj = parseFlexibleDate(payload?.startDate, now());
+    const endObj = new Date(startObj.getTime() + durationDays * DAY_MS);
+    const whatsappOptIn = parseBooleanOptIn(payload?.whatsappOptIn, true);
+    const isPaid = parseBooleanPaid(payload?.paid);
+    const memberCode = generateNextMemberCode(gym, existingMembers);
+    const uid = `${source}_${now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const memberDocId = `${gymId}_${uid}`;
+    const ts = new Date(now());
+
+    const docData = {
+      uid,
+      gymId,
+      memberCode,
+      name: cleanName,
+      phone: cleanPhone || '',
+      email: cleanEmail || '',
+      role: 'member',
+      status: 'active',
+      membershipStatus: isPaid ? 'active' : 'pending_payment',
+      membershipPlanId: planId,
+      membershipPlanName: planName,
+      membershipPlanPrice: amount,
+      membershipStartDate: startObj,
+      membershipEndDate: endObj,
+      whatsappOptIn,
+      source,
+      joinedAt: ts,
+    };
+
+    await db.doc(`members/${memberDocId}`).set(docData);
+    existingMembers.push({ id: memberDocId, ...docData });
+
+    return {
+      created: true,
+      duplicate: false,
+      memberDocId,
+      memberCode,
+      name: cleanName,
+      planName,
+      amount,
+      endDate: endObj,
+    };
+  }
+
+  function detectCsvColumns(headers) {
+    const cols = { name: '', phone: '', email: '', plan: '', startDate: '', consent: '', paid: '' };
+    const lowerHeaders = headers.map(h => ({ raw: h, l: String(h || '').trim().toLowerCase() }));
+
+    for (const { raw, l } of lowerHeaders) {
+      if (!cols.name && (l.includes('name') || l === 'member')) cols.name = raw;
+      if (!cols.phone && (l.includes('whatsapp') || l.includes('phone') || l.includes('mobile') || l.includes('contact'))) cols.phone = raw;
+      if (!cols.email && (l.includes('email') || l.includes('mail'))) cols.email = raw;
+      if (!cols.plan && (l.includes('plan') || l.includes('membership') || l.includes('package'))) cols.plan = raw;
+      if (!cols.consent && (l.includes('consent') || l.includes('opt') || l.includes('agree') || l.includes('reminder'))) cols.consent = raw;
+      if (!cols.paid && (l.includes('paid') || l.includes('fee status') || l.includes('payment status'))) cols.paid = raw;
+    }
+    // Prefer "start" over "join", and both over generic "date" (avoids picking Google Form "Timestamp")
+    const startMatch = lowerHeaders.find(({ l }) => l.includes('start'));
+    const joinMatch = lowerHeaders.find(({ l }) => l.includes('join'));
+    const dateMatch = lowerHeaders.find(({ l }) => l.includes('date') && !l.includes('expir') && !l.includes('end'));
+    cols.startDate = (startMatch || joinMatch || dateMatch)?.raw || '';
+    return cols;
+  }
+
+  function normalizeFormWebhookPayload(body) {
+    const out = {
+      name: body?.name || body?.memberName || body?.fullName || '',
+      phone: body?.phone || body?.whatsapp || body?.whatsappNumber || body?.mobile || '',
+      email: body?.email || '',
+      plan: body?.plan || body?.membershipPlan || '',
+      startDate: body?.startDate || '',
+      whatsappOptIn: body?.whatsappOptIn !== undefined ? body.whatsappOptIn : body?.whatsappConsent,
+      paid: body?.paid !== undefined ? body.paid : body?.feeStatus,
+    };
+
+    const keys = Object.keys(body || {});
+    for (const k of keys) {
+      if (['gymId', 'secret', 'name', 'memberName', 'fullName', 'phone', 'whatsapp', 'whatsappNumber', 'mobile', 'email', 'plan', 'membershipPlan', 'startDate', 'whatsappOptIn', 'whatsappConsent', 'paid', 'feeStatus'].includes(k)) {
+        continue;
+      }
+      const l = k.toLowerCase();
+      const val = body[k];
+      if (val === undefined || val === null || val === '') continue;
+      if (!out.name && (l.includes('name') || l === 'member')) out.name = val;
+      else if (!out.phone && (l.includes('whatsapp') || l.includes('phone') || l.includes('mobile') || l.includes('contact'))) out.phone = val;
+      else if (!out.email && (l.includes('email') || l.includes('mail'))) out.email = val;
+      else if (!out.plan && (l.includes('plan') || l.includes('membership') || l.includes('package'))) out.plan = val;
+      else if (!out.startDate && (l.includes('start') || l.includes('join') || (l.includes('date') && !l.includes('expir')))) out.startDate = val;
+      else if (out.whatsappOptIn === undefined && (l.includes('consent') || l.includes('opt') || l.includes('agree') || l.includes('reminder'))) out.whatsappOptIn = val;
+      else if (out.paid === undefined && (l.includes('paid') || l.includes('fee status') || l.includes('payment status'))) out.paid = val;
+    }
+    return out;
+  }
+
+  async function syncGymLinkedCsv({ gymId, gym, csvUrlOverride }) {
+    const csvUrl = String(csvUrlOverride || gym?.settings?.linkedCsvUrl || '').trim();
+    if (!isSafePublicCsvUrl(csvUrl)) {
+      const e = new Error('Please provide a valid public HTTPS CSV URL.');
+      e.status = 400;
+      throw e;
+    }
+
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
+    let csvText = '';
+    try {
+      const r = await fetchFn(csvUrl, { signal: ctl.signal });
+      if (!r.ok) {
+        const e = new Error(`Failed to fetch linked CSV (HTTP ${r.status}).`);
+        e.status = 502;
+        throw e;
+      }
+      csvText = await r.text();
+    } catch (err) {
+      if (err.status) throw err;
+      const e = new Error(err?.name === 'AbortError' ? 'Linked CSV fetch timed out.' : 'Unable to fetch linked CSV URL.');
+      e.status = err?.name === 'AbortError' ? 504 : 502;
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (csvText.length > 2 * 1024 * 1024) {
+      const e = new Error('Linked CSV exceeds maximum size of 2 MB.');
+      e.status = 400;
+      throw e;
+    }
+
+    const { headers, rows } = parseCsvRows(csvText);
+    if (!headers.length || rows.length === 0) {
+      await db.doc(`gyms/${gymId}`).update({
+        'settings.lastCsvSyncAt': new Date(now()),
+        'settings.lastCsvSyncCount': 0,
+      }).catch(() => {});
+      return { ok: true, imported: 0, skipped: 0, totalRows: 0 };
+    }
+    if (rows.length > 2000) {
+      const e = new Error('Linked CSV has too many rows (max 2000).');
+      e.status = 400;
+      throw e;
+    }
+
+    const cols = detectCsvColumns(headers);
+    const [membersSnap, plansSnap] = await Promise.all([
+      db.collection('members').where('gymId', '==', gymId).get(),
+      db.collection(`gyms/${gymId}/membership_plans`).get(),
+    ]);
+    const existingMembers = membersSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const plans = plansSnap.docs
+      .map(d => ({ id: d.id, ...d.data() }))
+      .filter(p => p.isActive !== false);
+
+    let imported = 0;
+    let skipped = 0;
+    for (const rowObj of rows) {
+      const res = await upsertGymFormMember({
+        gymId,
+        gym,
+        plans,
+        existingMembers,
+        source: 'csv_sync',
+        payload: {
+          name: cols.name ? rowObj[cols.name] : '',
+          phone: cols.phone ? rowObj[cols.phone] : '',
+          email: cols.email ? rowObj[cols.email] : '',
+          plan: cols.plan ? rowObj[cols.plan] : '',
+          startDate: cols.startDate ? rowObj[cols.startDate] : '',
+          whatsappOptIn: cols.consent ? rowObj[cols.consent] : undefined,
+          paid: cols.paid ? rowObj[cols.paid] : undefined,
+        },
+      });
+      if (res.created) imported += 1;
+      else skipped += 1;
+    }
+
+    await db.doc(`gyms/${gymId}`).update({
+      'settings.lastCsvSyncAt': new Date(now()),
+      'settings.lastCsvSyncCount': imported,
+    }).catch(() => {});
+
+    return { ok: true, imported, skipped, totalRows: rows.length };
+  }
+
+  // ── Google Form Real-Time Webhook (private Sheet Apps Script) ─────────────
+  app.post('/api/integrations/google-form-webhook', limit('gform-hook', 30, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const body = req.body || {};
+      const gymId = String(body.gymId || '').trim();
+      const secret = String(req.get('X-MSG-Webhook-Secret') || body.secret || '').trim();
+
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(gymId)) {
+        return res.status(400).json({ error: 'Invalid gymId.' });
+      }
+      const gymSnap = await db.doc(`gyms/${gymId}`).get();
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found.' });
+      const gym = gymSnap.data() || {};
+      const expectedSecret = String(gym.settings?.googleFormWebhookSecret || '').trim();
+      if (!expectedSecret || !secret || !safeEqualStringHash(secret, expectedSecret)) {
+        return res.status(403).json({ error: 'Invalid webhook secret.' });
+      }
+
+      const [membersSnap, plansSnap] = await Promise.all([
+        db.collection('members').where('gymId', '==', gymId).get(),
+        db.collection(`gyms/${gymId}/membership_plans`).get(),
+      ]);
+      const existingMembers = membersSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      const plans = plansSnap.docs
+        .map(d => ({ id: d.id, ...d.data() }))
+        .filter(p => p.isActive !== false);
+
+      const payload = normalizeFormWebhookPayload(body);
+      const result = await upsertGymFormMember({
+        gymId,
+        gym,
+        plans,
+        existingMembers,
+        payload,
+        source: 'google_form',
+      });
+
+      if (result.skipped) {
+        return res.status(400).json({ error: 'Valid name and phone or email are required.' });
+      }
+
+      if (result.created) {
+        const msg = `New Google Form Registration: ${result.name} (${result.memberCode}) — ${result.planName} (₹${Number(result.amount || 0).toLocaleString('en-IN')})`;
+        if (gym.ownerUid) {
+          await sendToUser({
+            uid: gym.ownerUid,
+            title: 'New Google Form Member',
+            body: msg,
+            data: { route: 'members', type: 'google_form_registration' },
+          });
+          await logDelivery({ gymId, uid: gym.ownerUid, type: 'google_form_registration', title: 'New Google Form Member', body: msg });
+        }
+        const ownerPhone = normalizePhone(gym.settings?.ownerWhatsAppPhone);
+        if (ownerPhone) {
+          await sendWhatsAppText({ to: ownerPhone, text: msg });
+        }
+      }
+
+      res.json({
+        ok: true,
+        created: !!result.created,
+        duplicate: !!result.duplicate,
+        memberDocId: result.memberDocId || '',
+        memberCode: result.memberCode || '',
+      });
+    } catch (err) { handleErr(res, err, 'Google Form webhook failed'); }
+  });
+
+  // ── Manual / On-Demand Linked CSV Sync ────────────────────────────────────
+  app.post('/api/gym/:gymId/sync-csv', requireAuth, limit('csv-sync', 10, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const { gymId } = req.params;
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(gymId || '')) {
+        return res.status(400).json({ error: 'Invalid gymId.' });
+      }
+      const gymSnap = await db.doc(`gyms/${gymId}`).get();
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found.' });
+      const gym = gymSnap.data() || {};
+      if (gym.ownerUid !== req.uid) return res.status(403).json({ error: 'Not the owner of this gym.' });
+
+      const csvUrlOverride = typeof req.body?.csvUrl === 'string' && req.body.csvUrl.trim()
+        ? req.body.csvUrl.trim()
+        : undefined;
+      if (!isSafePublicCsvUrl(csvUrlOverride || gym.settings?.linkedCsvUrl || '')) {
+        return res.status(400).json({ error: 'Please enter a valid public HTTPS Google Sheet CSV URL.' });
+      }
+
+      const result = await syncGymLinkedCsv({ gymId, gym, csvUrlOverride });
+      res.json(result);
+    } catch (err) { handleErr(res, err, 'CSV sync failed'); }
+  });
+
+  // ── Master Gym CSV Export (formula-injection safe) ────────────────────────
+  app.get('/api/gym/:gymId/export-csv', requireAuth, limit('csv-export', 20, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const { gymId } = req.params;
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(gymId || '')) {
+        return res.status(400).json({ error: 'Invalid gymId.' });
+      }
+      const gymSnap = await db.doc(`gyms/${gymId}`).get();
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found.' });
+      const gym = gymSnap.data() || {};
+      if (gym.ownerUid !== req.uid) return res.status(403).json({ error: 'Not the owner of this gym.' });
+
+      const [membersSnap, plansSnap] = await Promise.all([
+        db.collection('members').where('gymId', '==', gymId).get(),
+        db.collection(`gyms/${gymId}/membership_plans`).get(),
+      ]);
+      const planPrices = {};
+      plansSnap.docs.forEach(d => { planPrices[d.id] = Number(d.data()?.price) || 0; });
+
+      const nowMs = now();
+      const header = [
+        'Member ID', 'Name', 'Phone', 'Email', 'Plan', 'Fee (INR)',
+        'Start Date', 'Expiry Date', 'Days Left', 'Status',
+        'WhatsApp Opt-In', 'Source', 'Joined At',
+      ];
+      const lines = [header.map(escapeCsvCell).join(',')];
+
+      for (const d of membersSnap.docs) {
+        const m = d.data();
+        if (m.status === 'deleted') continue;
+        const startD = toDateObj(m.membershipStartDate);
+        const endD = toDateObj(m.membershipEndDate);
+        const joinedD = toDateObj(m.joinedAt);
+        const daysLeft = endD ? Math.ceil((endD.getTime() - nowMs) / DAY_MS) : '';
+        const fee = Number(m.membershipPlanPrice) || planPrices[m.membershipPlanId] || 0;
+        const row = [
+          m.memberCode || '',
+          m.name || '',
+          m.phone || '',
+          m.email || '',
+          m.membershipPlanName || '',
+          fee,
+          startD ? startD.toISOString().slice(0, 10) : '',
+          endD ? endD.toISOString().slice(0, 10) : '',
+          daysLeft,
+          m.membershipStatus || m.status || '',
+          m.whatsappOptIn === false ? 'No' : 'Yes',
+          m.source || 'app',
+          joinedD ? joinedD.toISOString().slice(0, 10) : '',
+        ];
+        lines.push(row.map(escapeCsvCell).join(','));
+      }
+
+      const slug = String(gym.name || 'gym').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'gym';
+      res.set('Content-Type', 'text/csv; charset=utf-8');
+      res.set('Content-Disposition', `attachment; filename="${slug}-members.csv"`);
+      res.send(lines.join('\r\n'));
+    } catch (err) { handleErr(res, err, 'CSV export failed'); }
+  });
+
   // ── Public Counter QR Walk-In Routes (no login required) ──────────────────
   app.get('/api/public/gym/:code', limit('pub-gym', 30, 60000), async (req, res) => {
     try {
@@ -1024,9 +1610,10 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
   app.post('/api/public/walkin-register', limit('pub-walkin', 10, 60000), async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: 'Database not configured' });
-      const { code, name, phone, planId, startDate } = req.body || {};
+      const { code, name, phone, planId, startDate, whatsappOptIn } = req.body || {};
       const cleanName = typeof name === 'string' ? name.trim().slice(0, 100) : '';
       const cleanPhone = normalizePhone(phone);
+      const optIn = parseBooleanOptIn(whatsappOptIn, true);
       if (cleanName.length < 2) return res.status(400).json({ error: 'Please enter a valid full name.' });
       if (!cleanPhone) return res.status(400).json({ error: 'Please enter a valid WhatsApp number.' });
       if (!planId || typeof planId !== 'string') return res.status(400).json({ error: 'Please select a membership plan.' });
@@ -1037,7 +1624,10 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
       const gymId = gymHit.id;
       const gym = gymHit.data || {};
 
-      const planSnap = await db.doc(`gyms/${gymId}/membership_plans/${planId}`).get();
+      const [planSnap, existingSnap] = await Promise.all([
+        db.doc(`gyms/${gymId}/membership_plans/${planId}`).get(),
+        db.collection('members').where('gymId', '==', gymId).get(),
+      ]);
       if (!planSnap.exists) return res.status(404).json({ error: 'Selected plan not found.' });
       const plan = planSnap.data();
       const amount = Number(plan.price) || 0;
@@ -1046,6 +1636,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
       const endObj = new Date(startObj.getTime() + durationDays * DAY_MS);
       const endStr = endObj.toISOString().slice(0, 10);
 
+      const memberCode = generateNextMemberCode(gym, existingSnap.docs.map(d => d.data()));
       const uid = `walkin_${now()}_${crypto.randomBytes(3).toString('hex')}`;
       const memberDocId = `${gymId}_${uid}`;
       const receiptToken = crypto.randomBytes(16).toString('hex');
@@ -1053,6 +1644,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
       await db.doc(`members/${memberDocId}`).set({
         uid,
         gymId,
+        memberCode,
         name: cleanName,
         phone: cleanPhone,
         email: '',
@@ -1064,6 +1656,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
         membershipPlanPrice: amount,
         membershipStartDate: startObj,
         membershipEndDate: endObj,
+        whatsappOptIn: optIn,
         source: 'qr_walkin',
         receiptToken,
         joinedAt: new Date(now()),
@@ -1077,16 +1670,18 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
         notes: { kind: 'member_renewal', gymId, memberDocId, planId, memberName: cleanName, planName: plan.name || 'Membership' },
       });
 
-      // Immediate welcome message to member via Meta WhatsApp Cloud API (if configured)
-      await sendWhatsAppMessage({
-        to: cleanPhone,
-        templateName: 'msg_welcome',
-        params: [cleanName, gym.name || 'our gym', plan.name || 'Membership', startStr, endStr],
-        fallbackText: `Welcome to ${gym.name || 'our gym'}, ${cleanName}! 💪\nPlan: ${plan.name || 'Membership'} (₹${amount.toLocaleString('en-IN')})\nStart: ${startStr}\nExpiry: ${endStr}\n\nWe'll remind you on WhatsApp before your plan expires.${paymentLinkUrl ? `\n\nPay online: ${paymentLinkUrl}` : ''}`,
-      });
+      // Immediate welcome message to member via Meta WhatsApp Cloud API (if opted-in & configured)
+      if (optIn) {
+        await sendWhatsAppMessage({
+          to: cleanPhone,
+          templateName: 'msg_welcome',
+          params: [cleanName, gym.name || 'our gym', plan.name || 'Membership', startStr, endStr],
+          fallbackText: `Welcome to ${gym.name || 'our gym'}, ${cleanName}! 💪\nID: ${memberCode}\nPlan: ${plan.name || 'Membership'} (₹${amount.toLocaleString('en-IN')})\nStart: ${startStr}\nExpiry: ${endStr}\n\nWe'll remind you on WhatsApp before your plan expires. Reply STOP to opt out.${paymentLinkUrl ? `\n\nPay online: ${paymentLinkUrl}` : ''}`,
+        });
+      }
 
       const ownerPhone = normalizePhone(gym.settings?.ownerWhatsAppPhone);
-      const waOwnerText = `Hi! I just registered via QR & paid at ${gym.name || 'your gym'}:\nName: ${cleanName}\nPlan: ${plan.name || 'Membership'}\nAmount: ₹${amount.toLocaleString('en-IN')}\nPhone: +${cleanPhone}\nStart: ${startStr}\nExpiry: ${endStr}`;
+      const waOwnerText = `Hi! I just registered via QR & paid at ${gym.name || 'your gym'}:\nMember ID: ${memberCode}\nName: ${cleanName}\nPlan: ${plan.name || 'Membership'}\nAmount: ₹${amount.toLocaleString('en-IN')}\nPhone: +${cleanPhone}\nStart: ${startStr}\nExpiry: ${endStr}`;
       const ownerWhatsAppLink = ownerPhone
         ? `https://wa.me/${ownerPhone}?text=${encodeURIComponent(waOwnerText)}`
         : '';
@@ -1094,6 +1689,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
       res.json({
         ok: true,
         memberDocId,
+        memberCode,
         receiptToken,
         gymName: gym.name || 'Gym',
         planName: plan.name || 'Membership',
@@ -1484,6 +2080,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
       campaignsDispatched: 0,
       inactivitySent: 0,
       digestsSent: 0,
+      csvSyncedMembers: 0,
     };
 
     try {
@@ -1500,6 +2097,16 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
         const gym = gDoc.data() || {};
         const ownerUid = gym.ownerUid;
         const thresholdDays = Number(gym.settings?.inactivityThresholdDays) || 5;
+
+        // 0. Auto-sync linked Google Sheet CSV if enabled
+        if (gym.settings?.csvSyncEnabled && gym.settings?.linkedCsvUrl) {
+          try {
+            const syncRes = await syncGymLinkedCsv({ gymId, gym });
+            summary.csvSyncedMembers += Number(syncRes?.imported) || 0;
+          } catch (syncErr) {
+            console.warn(`[MSG CSV Sync] Gym ${gymId} failed:`, syncErr?.message || syncErr);
+          }
+        }
 
         const membersSnap = await db.collection('members').where('gymId', '==', gymId).get();
         const activeMembers = membersSnap.docs
@@ -1534,7 +2141,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
                 const mTitle = 'Your Membership Expired';
                 const mBody = `Your ${membershipPlanName || 'gym'} membership has expired. Renew to keep training!`;
                 await sendToUser({ uid, title: mTitle, body: mBody, data: { route: 'membership', type: 'membership_essential' } });
-                if (memberPhone) {
+                if (memberPhone && mem.whatsappOptIn !== false) {
                   await sendWhatsAppMessage({
                     to: memberPhone,
                     templateName: 'msg_expiry_day',
@@ -1573,7 +2180,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
                 const title = daysLeft === 0 ? 'Membership Expires Today' : 'Membership Expiring Soon';
                 const body = `Your ${membershipPlanName || 'gym'} membership expires ${whenLabel}. Renew at the front desk to keep training!`;
                 await sendToUser({ uid, title, body, data: { route: 'membership', type: 'membership_reminder' } });
-                if (memberPhone) {
+                if (memberPhone && mem.whatsappOptIn !== false) {
                   await sendWhatsAppMessage({
                     to: memberPhone,
                     templateName: daysLeft === 0 ? 'msg_expiry_day' : 'msg_expiry_3d',
@@ -1597,7 +2204,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
                 const title = 'We miss you — renew your plan!';
                 const body = `Your ${membershipPlanName || 'gym'} plan expired ${Math.abs(daysLeft)} days ago. Come back anytime!`;
                 await sendToUser({ uid, title, body, data: { route: 'membership', type: 'membership_winback' } });
-                if (memberPhone) {
+                if (memberPhone && mem.whatsappOptIn !== false) {
                   await sendWhatsAppMessage({
                     to: memberPhone,
                     templateName: 'msg_winback_3d',

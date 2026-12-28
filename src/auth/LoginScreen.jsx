@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { C, fn, fb } from '../shared/theme.js';
 import { getFBAuth, setUserDoc, serverTimestamp } from '../shared/firebase.js';
+import { getBrandConfig } from '../shared/brand.js';
 import { SocialLogin } from '@capgo/capacitor-social-login';
 import msgLogoExact from '../assets/msg_logo_exact.svg';
 import msgLogoWhite from '../assets/msg_logo_white.svg';
@@ -20,6 +21,7 @@ const getSocialLoginConfig = () => {
 };
 
 export default function LoginScreen({ onLogin, darkMode }) {
+  const brand = getBrandConfig();
   const [mode, setMode]       = useState('login');
   const [email, setEmail]     = useState('');
   const [pass, setPass]       = useState('');
@@ -273,12 +275,51 @@ export default function LoginScreen({ onLogin, darkMode }) {
 
       {/* Logo */}
       <div style={{ textAlign: 'center', marginBottom: 32, zIndex: 1 }} className="msg-anim-scalein">
-        <img
-          src={darkMode ? msgLogoWhite : msgLogoExact}
-          alt="MSG"
-          style={{ height: 72, width: 'auto', objectFit: 'contain', display: 'block', margin: '0 auto' }}
-        />
-        <div style={{ color: C.sub, fontSize: 13, marginTop: 14, lineHeight: 1.6 }}>Train smart. Eat right. Track everything.</div>
+        {(brand.isWhiteLabel || brand.isDemoPreview) ? (
+          <>
+            {brand.isDemoPreview && (
+              <div style={{
+                display: 'inline-block', padding: '4px 10px', borderRadius: 20,
+                background: C.accent + '22', border: `1px solid ${C.accent}55`,
+                color: C.accent, fontSize: 10, fontWeight: 700, letterSpacing: '0.06em',
+                textTransform: 'uppercase', marginBottom: 12,
+              }}>
+                Live Demo Preview
+              </div>
+            )}
+            {brand.logoUrl ? (
+              <img
+                src={brand.logoUrl}
+                alt={brand.appName || 'Gym Logo'}
+                style={{ height: 72, width: 'auto', maxWidth: 180, objectFit: 'contain', display: 'block', margin: '0 auto', borderRadius: 14 }}
+              />
+            ) : (
+              <div style={{
+                width: 68, height: 68, borderRadius: 20, margin: '0 auto',
+                background: C.accent, color: '#111', fontWeight: 800, fontSize: 28,
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                boxShadow: C.accentShadow,
+              }}>
+                {(brand.appName || 'G').trim().split(/\s+/).slice(0, 2).map(w => w[0]).join('').toUpperCase()}
+              </div>
+            )}
+            <div style={{ color: C.text, fontSize: 24, fontWeight: 800, marginTop: 14, letterSpacing: '-0.02em' }}>
+              {brand.appName || 'Your Gym'}
+            </div>
+            <div style={{ color: C.sub, fontSize: 13, marginTop: 6, lineHeight: 1.6 }}>
+              {brand.tagline || 'Member & Gym Portal'}
+            </div>
+          </>
+        ) : (
+          <>
+            <img
+              src={darkMode ? msgLogoWhite : msgLogoExact}
+              alt="MSG"
+              style={{ height: 72, width: 'auto', objectFit: 'contain', display: 'block', margin: '0 auto' }}
+            />
+            <div style={{ color: C.sub, fontSize: 13, marginTop: 14, lineHeight: 1.6 }}>Train smart. Eat right. Track everything.</div>
+          </>
+        )}
       </div>
 
       {/* Card */}

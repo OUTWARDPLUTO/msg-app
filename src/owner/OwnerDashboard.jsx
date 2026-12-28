@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { AreaChart, Area, XAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import { C, fn, fb } from '../shared/theme.js';
 import { Card, Lbl, Spinner, UserAvatar } from '../shared/primitives.jsx';
-import { getFBFirestore, ensureGymCodeIndex } from '../shared/firebase.js';
+import { getFBFirestore, ensureGymCodeIndex, getAuthToken } from '../shared/firebase.js';
 import { ErrorBoundary } from '../App.jsx';
 import MemberListTab from './MemberListTab.jsx';
 import AlertsTab from './AlertsTab.jsx';
@@ -35,7 +35,8 @@ import {
   DumbbellIcon,
   SaladIcon,
   CalendarIcon,
-  ZapIcon
+  ZapIcon,
+  CheckIcon,
 } from '../components/visuals/index.js';
 
 const NAV = [
@@ -692,7 +693,92 @@ function DashboardTab({
   const [todayRevenue, setTodayRevenue] = useState(0);
   const [planPriceMap, setPlanPriceMap] = useState({});
   const [rawMembers, setRawMembers] = useState([]);
+  const [markingPaidId, setMarkingPaidId] = useState(null);
+  const [paidFeedback, setPaidFeedback] = useState('');
+  const [exportingCsv, setExportingCsv] = useState(false);
   const isDark = !C.isLight;
+
+  const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+
+  const handleExportCsv = async () => {
+    if (exportingCsv || !gymId) return;
+    setExportingCsv(true);
+    try {
+      const token = await getAuthToken();
+      if (!token) return;
+      const res = await fetch(`${API_URL}/api/gym/${gymId}/export-csv`, {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const slug = (gymName || 'gym').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'gym';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${slug}-members.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      console.warn('[DashboardTab] Export CSV failed:', e);
+    }
+    setExportingCsv(false);
+  };
+
+  const handleQuickMarkPaid = async (member) => {
+    const docId = member.id || (member.uid ? `${gymId}_${member.uid}` : null);
+    if (!docId || markingPaidId) return;
+    setMarkingPaidId(docId);
+    setPaidFeedback('');
+    try {
+      const db = await getFBFirestore();
+      const nowMs = Date.now();
+      let durationDays = 30;
+      let planPrice = Number(member.price) || Number(member.membershipPlanPrice) || 0;
+      if (member.membershipPlanId) {
+        const pSnap = await db.doc(`gyms/${gymId}/membership_plans/${member.membershipPlanId}`).get().catch(() => null);
+        if (pSnap?.exists) {
+          const pd = pSnap.data() || {};
+          if (Number(pd.durationDays) > 0) durationDays = Number(pd.durationDays);
+          if (!planPrice && Number(pd.price) > 0) planPrice = Number(pd.price);
+        }
+      }
+      const existingEnd = member.membershipEndDate?.toDate
+        ? member.membershipEndDate.toDate()
+        : (member.membershipEndDate ? new Date(member.membershipEndDate) : null);
+      const validEnd = existingEnd && !Number.isNaN(existingEnd.getTime()) ? existingEnd : null;
+      const newEnd = (member.membershipStatus === 'pending_payment' && validEnd && validEnd.getTime() > nowMs)
+        ? validEnd
+        : new Date(((validEnd && validEnd.getTime() > nowMs) ? validEnd.getTime() : nowMs) + durationDays * 86400000);
+      const ts = new Date(nowMs);
+      await db.doc(`members/${docId}`).update({
+        membershipStatus: 'active',
+        membershipEndDate: newEnd,
+        updatedAt: ts,
+      });
+      if (planPrice > 0) {
+        await db.collection(`gyms/${gymId}/payments`).add({
+          gymId,
+          memberUid: member.uid || docId,
+          memberName: member.name || 'Member',
+          planId: member.membershipPlanId || '',
+          planName: member.membershipPlanName || 'Membership',
+          amount: planPrice,
+          method: 'Cash / UPI',
+          date: ts.toISOString().slice(0, 10),
+          createdAt: ts,
+        });
+      }
+      setPaidFeedback(`Marked ${member.name || 'member'} as paid.`);
+      setTimeout(() => setPaidFeedback(''), 3000);
+    } catch (e) {
+      console.warn('[DashboardTab] Quick mark paid failed:', e);
+      setPaidFeedback('Could not mark paid. Try again.');
+      setTimeout(() => setPaidFeedback(''), 3000);
+    }
+    setMarkingPaidId(null);
+  };
 
   // ── Real-time listeners — all three update instantly on any data change ─────
   useEffect(() => {
@@ -988,13 +1074,28 @@ function DashboardTab({
         }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, padding: '0 4px' }}>
             <div style={{ fontSize: 13, fontFamily: fb, fontWeight: 700, color: C.text, letterSpacing: '-0.01em' }}>Member Overview</div>
-            <button
-              type="button"
-              onClick={() => navigateToMembers ? navigateToMembers('All', 'directory') : setTab('members')}
-              style={{ background: 'none', border: 'none', color: C.accent, fontSize: 11, fontFamily: fb, fontWeight: 700, cursor: 'pointer', padding: 0 }}
-            >
-              View Roster →
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                disabled={exportingCsv}
+                style={{
+                  background: isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.05)',
+                  border: `1px solid ${C.border}`, borderRadius: 8,
+                  color: C.text, fontSize: 10, fontFamily: fb, fontWeight: 700,
+                  cursor: exportingCsv ? 'wait' : 'pointer', padding: '4px 8px',
+                }}
+              >
+                {exportingCsv ? 'Exporting…' : 'Export CSV'}
+              </button>
+              <button
+                type="button"
+                onClick={() => navigateToMembers ? navigateToMembers('All', 'directory') : setTab('members')}
+                style={{ background: 'none', border: 'none', color: C.accent, fontSize: 11, fontFamily: fb, fontWeight: 700, cursor: 'pointer', padding: 0 }}
+              >
+                View Roster →
+              </button>
+            </div>
           </div>
           <div className="msg-cascade" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 }}>
             {[
@@ -1093,6 +1194,11 @@ function DashboardTab({
                   View All →
                 </button>
               </div>
+              {paidFeedback && (
+                <div style={{ fontSize: 11, fontFamily: fb, fontWeight: 600, color: paidFeedback.startsWith('Marked') ? C.green : C.red, marginBottom: 8, padding: '0 2px' }}>
+                  {paidFeedback}
+                </div>
+              )}
               {dueList.length === 0 ? (
                 <div style={{ fontSize: 12, color: C.green, fontFamily: fn, padding: '6px 2px 2px' }}>All caught up — no pending renewals right now.</div>
               ) : (
@@ -1118,11 +1224,26 @@ function DashboardTab({
                             ₹{m.price.toLocaleString('en-IN')} · {m.statusLabel}
                           </div>
                         </div>
-                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                        <div style={{ display: 'flex', gap: 5, flexShrink: 0, alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            disabled={markingPaidId === (m.id || `${gymId}_${m.uid}`)}
+                            onClick={() => handleQuickMarkPaid(m)}
+                            style={{
+                              padding: '6px 8px', borderRadius: 8,
+                              background: C.accent + '22', border: `1px solid ${C.accent}55`,
+                              color: C.accent, fontSize: 11, fontFamily: fb, fontWeight: 700,
+                              cursor: markingPaidId === (m.id || `${gymId}_${m.uid}`) ? 'wait' : 'pointer',
+                              display: 'inline-flex', alignItems: 'center', gap: 3,
+                            }}
+                          >
+                            <CheckIcon size={11} color={C.accent} strokeWidth={3} />
+                            {markingPaidId === (m.id || `${gymId}_${m.uid}`) ? '…' : 'Paid'}
+                          </button>
                           {digits.length >= 10 && (
                             <>
-                              <a href={`tel:${digits}`} style={{ padding: '6px 10px', borderRadius: 8, background: C.green + '20', border: `1px solid ${C.green}44`, color: C.green, fontSize: 11, fontFamily: fb, fontWeight: 700, textDecoration: 'none' }}>Call</a>
-                              <a href={`https://wa.me/${waPhone}?text=${waText}`} target="_blank" rel="noopener noreferrer" style={{ padding: '6px 10px', borderRadius: 8, background: '#25D36622', border: '1px solid #25D36655', color: '#25D366', fontSize: 11, fontFamily: fb, fontWeight: 700, textDecoration: 'none' }}>WA</a>
+                              <a href={`tel:${digits}`} style={{ padding: '6px 9px', borderRadius: 8, background: C.green + '20', border: `1px solid ${C.green}44`, color: C.green, fontSize: 11, fontFamily: fb, fontWeight: 700, textDecoration: 'none' }}>Call</a>
+                              <a href={`https://wa.me/${waPhone}?text=${waText}`} target="_blank" rel="noopener noreferrer" style={{ padding: '6px 9px', borderRadius: 8, background: '#25D36622', border: '1px solid #25D36655', color: '#25D366', fontSize: 11, fontFamily: fb, fontWeight: 700, textDecoration: 'none' }}>WA</a>
                             </>
                           )}
                         </div>

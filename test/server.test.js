@@ -1061,3 +1061,252 @@ test('Razorpay payment_link.paid auto-renews member and notifies owner; cron sen
     assert.equal(waCalls.length, waCount);
   });
 });
+
+test('POST /api/integrations/google-form-webhook verifies secret, creates member with code, deduplicates, and notifies owner', async () => {
+  await db.doc(`gyms/${GYM_ID}`).set({
+    name: 'Titan Gym', ownerUid: OWNER_UID, plan: 'monthly', gymCode: 'TITAN1',
+    settings: { googleFormWebhookSecret: 'gf_secret_123', ownerWhatsAppPhone: '919876543210' },
+  });
+  await db.doc(`gyms/${GYM_ID}/membership_plans/plan_m`).set({ name: 'Monthly', price: 1500, durationDays: 30, isActive: true });
+  await db.doc(`users/${OWNER_UID}/devices/d1`).set({ fcmToken: 'tok_owner', notificationsEnabled: true, installationId: 'd1' });
+
+  const waCalls = [];
+  const pushes = [];
+  const fetchFn = async (url, opts) => {
+    if (url.includes('graph.facebook.com')) {
+      waCalls.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({}) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  const fakeMessaging = { async send(m) { pushes.push(m); return 'ok'; } };
+
+  await withServer(defaultDeps({
+    messaging: fakeMessaging,
+    fetchFn,
+    env: { ...defaultDeps().env, WA_PHONE_NUMBER_ID: '12345', WA_ACCESS_TOKEN: 'wa_tok' },
+  }), async (base) => {
+    // Missing/wrong secret -> 403
+    const rBad = await fetch(`${base}/api/integrations/google-form-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gymId: GYM_ID, secret: 'wrong', name: 'Rohan', phone: '9988776655' }),
+    });
+    assert.equal(rBad.status, 403);
+
+    // Valid raw Google Form headers
+    const rOk = await fetch(`${base}/api/integrations/google-form-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        gymId: GYM_ID,
+        secret: 'gf_secret_123',
+        'Member name': 'Rohan Verma',
+        'WhatsApp number': '9988776655',
+        'Membership plan': 'Monthly — ₹1,500',
+        'Start date': '2026-12-01',
+        'I agree to receive WhatsApp reminders': 'Yes',
+      }),
+    });
+    assert.equal(rOk.status, 200);
+    const d1 = await rOk.json();
+    assert.equal(d1.ok, true);
+    assert.equal(d1.created, true);
+    assert.equal(d1.duplicate, false);
+    assert.match(d1.memberCode, /^TIT-001$/);
+
+    const saved = (await db.doc(`members/${d1.memberDocId}`).get()).data();
+    assert.equal(saved.whatsappOptIn, true);
+    assert.equal(saved.source, 'google_form');
+    assert.equal(saved.membershipPlanName, 'Monthly');
+    assert.equal(pushes.length, 1);
+    assert.ok(waCalls.some(w => w.to === '919876543210' && w.text.body.includes('Rohan Verma') && w.text.body.includes('TIT-001')));
+
+    // Duplicate submission skipped
+    const rDup = await fetch(`${base}/api/integrations/google-form-webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-MSG-Webhook-Secret': 'gf_secret_123' },
+      body: JSON.stringify({ gymId: GYM_ID, name: 'Rohan Verma', phone: '9988776655' }),
+    });
+    assert.equal(rDup.status, 200);
+    const d2 = await rDup.json();
+    assert.equal(d2.created, false);
+    assert.equal(d2.duplicate, true);
+  });
+});
+
+test('POST /api/gym/:gymId/sync-csv blocks non-owner & SSRF URLs, imports rows, and deduplicates on rerun', async () => {
+  await db.doc(`gyms/${GYM_ID}`).set({
+    name: 'Titan Gym', ownerUid: OWNER_UID, plan: 'monthly', gymCode: 'TITAN1',
+    settings: { linkedCsvUrl: 'https://docs.google.com/spreadsheets/d/demo/pub?output=csv' },
+  });
+  await db.doc(`gyms/${GYM_ID}/membership_plans/plan_m`).set({ name: 'Monthly', price: 1500, durationDays: 30, isActive: true });
+
+  const sampleCsv = [
+    'Timestamp,Member Name,WhatsApp Number,Email,Plan,Start Date,Consent',
+    '2026-12-01 10:00,"Karan, Jr.",9876500001,karan@test.com,Monthly,01/12/2026,Yes',
+    '2026-12-01 10:05,Priya Singh,9876500002,priya@test.com,Monthly,2026-12-02,No',
+    '2026-12-01 10:06,Karan Duplicate,9876500001,karan2@test.com,Monthly,2026-12-02,Yes',
+  ].join('\n');
+
+  const fetchFn = async (url) => {
+    if (url.includes('docs.google.com')) {
+      return { ok: true, status: 200, text: async () => sampleCsv };
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  await withServer(defaultDeps({ fetchFn }), async (base) => {
+    // Non-owner -> 403
+    const r403 = await fetch(`${base}/api/gym/${GYM_ID}/sync-csv`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(r403.status, 403);
+
+    // SSRF URLs blocked -> 400
+    for (const badUrl of ['http://docs.google.com/x.csv', 'https://localhost/secret.csv', 'https://127.0.0.1/a.csv', 'https://169.254.169.254/latest/meta-data', 'https://10.0.0.1/a.csv', 'https://192.168.1.5/a.csv']) {
+      const rBad = await fetch(`${base}/api/gym/${GYM_ID}/sync-csv`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+        body: JSON.stringify({ csvUrl: badUrl }),
+      });
+      assert.equal(rBad.status, 400, `Expected 400 for ${badUrl}`);
+    }
+
+    // Valid import (2 unique, 1 intra-file duplicate skipped)
+    const r1 = await fetch(`${base}/api/gym/${GYM_ID}/sync-csv`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(r1.status, 200);
+    const s1 = await r1.json();
+    assert.equal(s1.imported, 2);
+    assert.equal(s1.skipped, 1);
+    assert.equal(s1.totalRows, 3);
+
+    // Verify Priya's opt-in=false parsed properly
+    const allMems = (await db.collection('members').where('gymId', '==', GYM_ID).get()).docs.map(d => d.data());
+    const priya = allMems.find(m => m.email === 'priya@test.com');
+    assert.equal(priya.whatsappOptIn, false);
+    const karan = allMems.find(m => m.email === 'karan@test.com');
+    assert.equal(karan.name, 'Karan, Jr.');
+    assert.equal(karan.whatsappOptIn, true);
+
+    // Rerun skips all duplicates
+    const r2 = await fetch(`${base}/api/gym/${GYM_ID}/sync-csv`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({}),
+    });
+    const s2 = await r2.json();
+    assert.equal(s2.imported, 0);
+    assert.equal(s2.skipped, 3);
+  });
+});
+
+test('GET /api/gym/:gymId/export-csv enforces owner auth and neutralizes formula injection', async () => {
+  await db.doc(`gyms/${GYM_ID}`).set({ name: 'Titan Gym', ownerUid: OWNER_UID, plan: 'monthly', gymCode: 'TITAN1' });
+  await db.doc(`members/${GYM_ID}_m1`).set({
+    uid: 'm1', gymId: GYM_ID, memberCode: 'TIT-001', name: '=SUM(A1)', phone: '919876543210',
+    email: 'sum@test.com', status: 'active', membershipStatus: 'active',
+    membershipPlanName: 'Monthly', membershipPlanPrice: 1500, whatsappOptIn: true, source: 'google_form',
+  });
+
+  await withServer(defaultDeps(), async (base) => {
+    const r403 = await fetch(`${base}/api/gym/${GYM_ID}/export-csv`, {
+      headers: { Authorization: 'Bearer other-token' },
+    });
+    assert.equal(r403.status, 403);
+
+    const rOk = await fetch(`${base}/api/gym/${GYM_ID}/export-csv`, {
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    assert.equal(rOk.status, 200);
+    assert.match(rOk.headers.get('content-type') || '', /text\/csv/i);
+    const csv = await rOk.text();
+    assert.ok(csv.includes('Member ID,Name,Phone'));
+    assert.ok(csv.includes('TIT-001'));
+    assert.ok(csv.includes("'=SUM(A1)"));
+    assert.ok(!csv.includes(',=SUM(A1),'));
+  });
+});
+
+test('WhatsApp STOP/START updates opt-in and cron skips opted-out WhatsApp while auto-syncing CSV', async () => {
+  nowMs = MORNING_IST_MS;
+  await db.doc(`gyms/${GYM_ID}`).set({
+    name: 'Pulse Gym', ownerUid: OWNER_UID, plan: 'monthly', gymCode: 'PULS01',
+    settings: {
+      csvSyncEnabled: true,
+      linkedCsvUrl: 'https://docs.google.com/spreadsheets/d/auto/pub?output=csv',
+    },
+  });
+  await db.doc(`gyms/${GYM_ID}/membership_plans/plan_m`).set({ name: 'Monthly', price: 1200, durationDays: 30, isActive: true });
+  await db.doc(`members/${GYM_ID}_mem_opt`).set({
+    uid: 'mem_opt', gymId: GYM_ID, name: 'Amit', phone: '919911223344', status: 'active',
+    membershipStatus: 'active', membershipPlanId: 'plan_m', membershipPlanName: 'Monthly', membershipPlanPrice: 1200,
+    membershipEndDate: new Date(MORNING_IST_MS + 2 * DAY_MS), // 2d left -> reminder eligible
+    whatsappOptIn: true,
+  });
+  await db.doc('users/mem_opt').set({ uid: 'mem_opt', gymId: GYM_ID, role: 'member', lastActiveAt: new Date(MORNING_IST_MS) });
+  await db.doc('users/mem_opt/devices/d1').set({ fcmToken: 'tok_amit', notificationsEnabled: true, installationId: 'd1' });
+
+  const waCalls = [];
+  const pushes = [];
+  const autoCsv = 'Name,Phone,Plan\nNeha Auto,9876599999,Monthly';
+  const fetchFn = async (url, opts) => {
+    if (url.includes('graph.facebook.com')) {
+      waCalls.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({}) };
+    }
+    if (url.includes('docs.google.com')) {
+      return { ok: true, status: 200, text: async () => autoCsv };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  const fakeMessaging = { async send(m) { pushes.push(m); return 'ok'; } };
+  const waSecret = 'wa_app_sec_test';
+
+  await withServer(defaultDeps({
+    messaging: fakeMessaging,
+    fetchFn,
+    env: { ...defaultDeps().env, CRON_SECRET: 'cron_s', WA_APP_SECRET: waSecret, WA_PHONE_NUMBER_ID: '12345', WA_ACCESS_TOKEN: 'wa_tok' },
+  }), async (base) => {
+    // 1. Member sends STOP
+    const stopBody = JSON.stringify({
+      entry: [{ changes: [{ value: { messages: [{ type: 'text', from: '919911223344', text: { body: 'STOP' } }] } }] }],
+    });
+    const rStop = await fetch(`${base}/api/whatsapp/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=' + sign(waSecret, stopBody) },
+      body: stopBody,
+    });
+    assert.equal(rStop.status, 200);
+    assert.equal((await db.doc(`members/${GYM_ID}_mem_opt`).get()).data().whatsappOptIn, false);
+    assert.ok(waCalls.some(w => w.to === '919911223344' && w.text.body.toLowerCase().includes('unsubscribed')));
+
+    // 2. Cron skips WhatsApp reminder for opted-out member, still sends FCM, and auto-syncs CSV
+    waCalls.length = 0;
+    const cr = await fetch(`${base}/api/cron/run`, { method: 'POST', headers: { Authorization: 'Bearer cron_s' } });
+    const cs = await cr.json();
+    assert.equal(cs.expiryRemindersSent, 1);
+    assert.equal(cs.csvSyncedMembers, 1);
+    assert.equal(waCalls.length, 0);
+    assert.ok(pushes.length >= 1);
+
+    // 3. Member sends START -> re-enabled
+    const startBody = JSON.stringify({
+      entry: [{ changes: [{ value: { messages: [{ type: 'text', from: '919911223344', text: { body: 'START' } }] } }] }],
+    });
+    const rStart = await fetch(`${base}/api/whatsapp/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=' + sign(waSecret, startBody) },
+      body: startBody,
+    });
+    assert.equal(rStart.status, 200);
+    assert.equal((await db.doc(`members/${GYM_ID}_mem_opt`).get()).data().whatsappOptIn, true);
+    assert.ok(waCalls.some(w => w.to === '919911223344' && w.text.body.toLowerCase().includes('re-enabled')));
+  });
+});

@@ -1,0 +1,9 @@
+{
+  "slug": "example-gym",
+  "gymCode": "DEMO01",
+  "appName": "IronFit Gym",
+  "appId": "com.msg.ironfit",
+  "accent": "#E53935",
+  "tagline": "Train Hard. Track Everything.",
+  "logo": ""
+}

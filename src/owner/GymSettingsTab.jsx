@@ -35,12 +35,43 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   const [copiedJoinLink, setCopiedJoinLink] = useState(false);
   const [showWalkInPrint, setShowWalkInPrint] = useState(false);
 
+  // Google Form QR & Linked CSV Sync states
+  const [googleFormUrl, setGoogleFormUrl] = useState('');
+  const [linkedCsvUrl, setLinkedCsvUrl] = useState('');
+  const [csvSyncEnabled, setCsvSyncEnabled] = useState(false);
+  const [webhookSecret, setWebhookSecret] = useState('');
+  const [lastCsvSyncAt, setLastCsvSyncAt] = useState(null);
+  const [lastCsvSyncCount, setLastCsvSyncCount] = useState(0);
+  const [copiedFormLink, setCopiedFormLink] = useState(false);
+  const [showFormPrint, setShowFormPrint] = useState(false);
+  const [syncingCsv, setSyncingCsv] = useState(false);
+  const [csvSyncMsg, setCsvSyncMsg] = useState(null);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const [copiedScript, setCopiedScript] = useState(false);
+  const [showWebhookBox, setShowWebhookBox] = useState(false);
+
+  // White-label & Demo Preview states
+  const [brandTagline, setBrandTagline] = useState('');
+  const [brandAccent, setBrandAccent] = useState('#E53935');
+  const [brandLogoUrl, setBrandLogoUrl] = useState('');
+  const [copiedPreviewLink, setCopiedPreviewLink] = useState(false);
+
+  const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+
+  const generateWebhookSecret = () => {
+    const arr = new Uint8Array(12);
+    if (window.crypto?.getRandomValues) window.crypto.getRandomValues(arr);
+    else for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+    return Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
+  };
+
   const handleSave = async () => {
     setLoading(true);
     try {
       const db = await getFBFirestore();
       const newName = name.trim() || gymName;
       const cleanWa = ownerWhatsAppPhone.replace(/\D/g, '');
+      const cleanAccent = /^#[0-9a-fA-F]{6}$/.test(brandAccent.trim()) ? brandAccent.trim().toUpperCase() : '#E53935';
       await db.doc(`gyms/${gymId}`).update({
         name: newName,
         'settings.inactivityThresholdDays': threshold,
@@ -51,6 +82,13 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
         'settings.useStaticQr': useStaticQr,
         'settings.ownerWhatsAppPhone': cleanWa,
         'settings.upiId': upiId.trim(),
+        'settings.googleFormUrl': googleFormUrl.trim(),
+        'settings.linkedCsvUrl': linkedCsvUrl.trim(),
+        'settings.csvSyncEnabled': csvSyncEnabled,
+        ...(webhookSecret ? { 'settings.googleFormWebhookSecret': webhookSecret } : {}),
+        'settings.brandTagline': brandTagline.trim(),
+        'settings.brandAccent': cleanAccent,
+        'settings.brandLogoUrl': brandLogoUrl.trim(),
       });
       localStorage.setItem('msg_gym_name', newName);
       window.dispatchEvent(new CustomEvent('msg_gym_name_changed', { detail: newName }));
@@ -58,6 +96,95 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
       setTimeout(() => setSaved(false), 2000);
     } catch (e) { console.warn(e); }
     setLoading(false);
+  };
+
+  const handleSyncCsvNow = async () => {
+    if (syncingCsv) return;
+    setSyncingCsv(true);
+    setCsvSyncMsg(null);
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in again.');
+      const res = await fetch(`${API_URL}/api/gym/${gymId}/sync-csv`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({ csvUrl: linkedCsvUrl.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'CSV sync failed.');
+      setLastCsvSyncAt(new Date());
+      setLastCsvSyncCount(data.imported || 0);
+      setCsvSyncMsg({
+        ok: true,
+        text: `Synced! ${data.imported || 0} new member${data.imported === 1 ? '' : 's'} imported, ${data.skipped || 0} skipped (${data.totalRows || 0} rows).`,
+      });
+    } catch (err) {
+      setCsvSyncMsg({ ok: false, text: err?.message || 'Could not sync CSV.' });
+    }
+    setSyncingCsv(false);
+  };
+
+  const handleExportMasterCsv = async () => {
+    if (exportingCsv) return;
+    setExportingCsv(true);
+    setCsvSyncMsg(null);
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in again.');
+      const res = await fetch(`${API_URL}/api/gym/${gymId}/export-csv`, {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Failed to export CSV.');
+      }
+      const blob = await res.blob();
+      const slug = (name || gymName || 'gym').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'gym';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${slug}-members.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setCsvSyncMsg({ ok: false, text: err?.message || 'Export failed.' });
+    }
+    setExportingCsv(false);
+  };
+
+  const handleCopyAppsScript = async () => {
+    let secret = webhookSecret;
+    if (!secret) {
+      secret = generateWebhookSecret();
+      setWebhookSecret(secret);
+      try {
+        const db = await getFBFirestore();
+        await db.doc(`gyms/${gymId}`).update({ 'settings.googleFormWebhookSecret': secret });
+      } catch (e) { console.warn(e); }
+    }
+    const script = [
+      'function onFormSubmit(e) {',
+      '  var row = e.namedValues || {};',
+      '  var payload = { gymId: "' + gymId + '", secret: "' + secret + '" };',
+      '  Object.keys(row).forEach(function(k) { payload[k] = (row[k] && row[k][0]) ? row[k][0] : ""; });',
+      '  UrlFetchApp.fetch("' + API_URL + '/api/integrations/google-form-webhook", {',
+      '    method: "post",',
+      '    contentType: "application/json",',
+      '    payload: JSON.stringify(payload),',
+      '    muteHttpExceptions: true',
+      '  });',
+      '}',
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(script);
+    } catch {}
+    setCopiedScript(true);
+    setTimeout(() => setCopiedScript(false), 2500);
   };
 
   const loadRazorpaySDK = () => {
@@ -171,6 +298,16 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
         setUseStaticQr(s.useStaticQr || false);
         setOwnerWhatsAppPhone(s.ownerWhatsAppPhone || '');
         setUpiId(s.upiId || '');
+        setGoogleFormUrl(s.googleFormUrl || '');
+        setLinkedCsvUrl(s.linkedCsvUrl || '');
+        setCsvSyncEnabled(Boolean(s.csvSyncEnabled));
+        setWebhookSecret(s.googleFormWebhookSecret || '');
+        const rawSyncAt = s.lastCsvSyncAt?.toDate ? s.lastCsvSyncAt.toDate() : (s.lastCsvSyncAt ? new Date(s.lastCsvSyncAt) : null);
+        setLastCsvSyncAt(rawSyncAt && !Number.isNaN(rawSyncAt.getTime()) ? rawSyncAt : null);
+        setLastCsvSyncCount(Number(s.lastCsvSyncCount) || 0);
+        setBrandTagline(s.brandTagline || '');
+        setBrandAccent(s.brandAccent || '#E53935');
+        setBrandLogoUrl(s.brandLogoUrl || '');
       }
 
       if (ownerUid) {
@@ -532,6 +669,257 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           })()}
         </div>
 
+        {/* Google Form QR & Linked CSV Card */}
+        <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '20px', marginBottom: 20 }}>
+          <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 14 }}>
+            Google Form QR & Linked CSV
+          </div>
+
+          <div style={{ marginBottom: 14 }}>
+            <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginBottom: 6 }}>Google Form Registration URL</div>
+            <input
+              type="url"
+              value={googleFormUrl}
+              onChange={e => setGoogleFormUrl(e.target.value)}
+              placeholder="https://forms.gle/..."
+              style={{
+                width: '100%', boxSizing: 'border-box', background: C.bg,
+                border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 14px',
+                color: C.text, fontSize: 14, fontFamily: fn, outline: 'none',
+              }}
+            />
+          </div>
+
+          {/^https?:\/\//i.test(googleFormUrl.trim()) && (
+            <div style={{ background: C.bg, borderRadius: 14, padding: 16, textAlign: 'center', border: `1px solid ${C.border}`, marginBottom: 16 }}>
+              <div style={{ fontSize: 12, fontFamily: fb, fontWeight: 700, color: C.text, marginBottom: 4 }}>Reception Registration QR</div>
+              <div style={{ fontSize: 11, color: C.sub, fontFamily: fn, marginBottom: 12 }}>New members scan to fill your Google Form.</div>
+              <div style={{ background: '#fff', padding: 10, borderRadius: 12, display: 'inline-block', marginBottom: 12 }}>
+                <img
+                  src={`https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(googleFormUrl.trim())}`}
+                  alt="Google Form Registration QR"
+                  style={{ width: 140, height: 140, display: 'block' }}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(googleFormUrl.trim()).catch(() => {});
+                    setCopiedFormLink(true);
+                    setTimeout(() => setCopiedFormLink(false), 2000);
+                  }}
+                  style={{ flex: 1, padding: '10px', borderRadius: 10, background: C.s2, border: `1px solid ${C.border}`, color: copiedFormLink ? C.green : C.text, fontFamily: fb, fontWeight: 600, fontSize: 12, cursor: 'pointer' }}
+                >
+                  {copiedFormLink ? 'Link Copied!' : 'Copy Form Link'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowFormPrint(true)}
+                  style={{ flex: 1, padding: '10px', borderRadius: 10, background: C.accent, border: 'none', color: '#111', fontFamily: fb, fontWeight: 700, fontSize: 12, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                >
+                  <PrinterIcon size={14} color="#111" />
+                  Print Form QR
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginBottom: 6 }}>
+              Linked Google Sheet CSV URL (File → Share → Publish to web → CSV)
+            </div>
+            <input
+              type="url"
+              value={linkedCsvUrl}
+              onChange={e => setLinkedCsvUrl(e.target.value)}
+              placeholder="https://docs.google.com/spreadsheets/d/.../pub?output=csv"
+              style={{
+                width: '100%', boxSizing: 'border-box', background: C.bg,
+                border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 14px',
+                color: C.text, fontSize: 13, fontFamily: fn, outline: 'none',
+              }}
+            />
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <div>
+              <div style={{ fontSize: 14, color: C.text, fontFamily: fb, fontWeight: 600 }}>Auto-Sync Linked CSV</div>
+              <div style={{ fontSize: 11, color: C.sub, fontFamily: fn, marginTop: 2 }}>
+                {lastCsvSyncAt
+                  ? `Last synced ${lastCsvSyncAt.toLocaleString('en-IN')} (${lastCsvSyncCount} imported)`
+                  : 'Syncs automatically with daily cron'}
+              </div>
+            </div>
+            <SettingsToggle on={csvSyncEnabled} onTap={() => setCsvSyncEnabled(!csvSyncEnabled)} />
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+            <button
+              type="button"
+              onClick={handleSyncCsvNow}
+              disabled={syncingCsv || !linkedCsvUrl.trim()}
+              style={{
+                flex: 1, padding: '11px', borderRadius: 12, border: 'none',
+                background: linkedCsvUrl.trim() ? C.accent : C.s2,
+                color: linkedCsvUrl.trim() ? '#111' : C.muted,
+                fontFamily: fb, fontWeight: 700, fontSize: 12,
+                cursor: syncingCsv || !linkedCsvUrl.trim() ? 'not-allowed' : 'pointer',
+              }}
+            >
+              {syncingCsv ? 'Syncing…' : 'Sync CSV Now'}
+            </button>
+            <button
+              type="button"
+              onClick={handleExportMasterCsv}
+              disabled={exportingCsv}
+              style={{
+                flex: 1, padding: '11px', borderRadius: 12,
+                background: C.s2, border: `1px solid ${C.border}`,
+                color: C.text, fontFamily: fb, fontWeight: 700, fontSize: 12,
+                cursor: exportingCsv ? 'wait' : 'pointer',
+              }}
+            >
+              {exportingCsv ? 'Preparing…' : 'Download Gym Master CSV'}
+            </button>
+          </div>
+
+          {csvSyncMsg && (
+            <div style={{
+              fontSize: 12, fontFamily: fn, padding: '10px 12px', borderRadius: 10, marginBottom: 12,
+              background: (csvSyncMsg.ok ? C.green : C.red) + '1A',
+              color: csvSyncMsg.ok ? C.green : C.red,
+              border: `1px solid ${(csvSyncMsg.ok ? C.green : C.red)}44`,
+            }}>
+              {csvSyncMsg.text}
+            </div>
+          )}
+
+          <div style={{ background: C.bg, borderRadius: 12, border: `1px solid ${C.border}`, padding: 12 }}>
+            <button
+              type="button"
+              onClick={() => setShowWebhookBox(v => !v)}
+              style={{
+                width: '100%', background: 'none', border: 'none', padding: 0,
+                display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                color: C.text, fontFamily: fb, fontWeight: 700, fontSize: 12, cursor: 'pointer',
+              }}
+            >
+              <span>Real-Time Private Sheet Webhook (Google Apps Script)</span>
+              <span style={{ color: C.sub }}>{showWebhookBox ? 'Hide' : 'Setup'}</span>
+            </button>
+            {showWebhookBox && (
+              <div style={{ marginTop: 10 }}>
+                <div style={{ fontSize: 11, color: C.sub, fontFamily: fn, lineHeight: 1.5, marginBottom: 10 }}>
+                  Keep your Google Sheet 100% private. Open your Sheet → <strong>Extensions → Apps Script</strong>, paste the script below, and add an <strong>On form submit</strong> trigger.
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyAppsScript}
+                  style={{
+                    width: '100%', padding: '10px', borderRadius: 10,
+                    background: copiedScript ? C.green : C.s2,
+                    border: `1px solid ${copiedScript ? C.green : C.border}`,
+                    color: copiedScript ? '#111' : C.text,
+                    fontFamily: fb, fontWeight: 700, fontSize: 12, cursor: 'pointer',
+                  }}
+                >
+                  {copiedScript ? 'Apps Script Copied!' : webhookSecret ? 'Copy Apps Script' : 'Generate Secret & Copy Script'}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* White-Label & Demo Preview Card */}
+        <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '20px', marginBottom: 20 }}>
+          <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 14 }}>
+            White-Label & Demo Preview
+          </div>
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginBottom: 6 }}>Brand Tagline</div>
+            <input
+              value={brandTagline}
+              onChange={e => setBrandTagline(e.target.value)}
+              placeholder="e.g. Train Hard. Track Everything."
+              style={{
+                width: '100%', boxSizing: 'border-box', background: C.bg,
+                border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 14px',
+                color: C.text, fontSize: 14, fontFamily: fn, outline: 'none',
+              }}
+            />
+          </div>
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginBottom: 8 }}>Brand Accent Color</div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
+              {['#E53935', '#2563EB', '#16A34A', '#D97706', '#7C3AED', '#0EA5E9'].map(hex => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => setBrandAccent(hex)}
+                  aria-label={`Set accent ${hex}`}
+                  style={{
+                    width: 28, height: 28, borderRadius: '50%', background: hex, cursor: 'pointer',
+                    border: brandAccent.toUpperCase() === hex ? `2px solid ${C.text}` : '2px solid transparent',
+                  }}
+                />
+              ))}
+              <input
+                value={brandAccent}
+                onChange={e => setBrandAccent(e.target.value)}
+                placeholder="#E53935"
+                style={{
+                  width: 96, background: C.bg, border: `1px solid ${C.border}`,
+                  borderRadius: 10, padding: '6px 10px', color: C.text, fontSize: 12, fontFamily: fn, outline: 'none',
+                }}
+              />
+            </div>
+          </div>
+          <div style={{ marginBottom: 14 }}>
+            <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginBottom: 6 }}>Logo URL (optional)</div>
+            <input
+              type="url"
+              value={brandLogoUrl}
+              onChange={e => setBrandLogoUrl(e.target.value)}
+              placeholder="https://.../logo.png"
+              style={{
+                width: '100%', boxSizing: 'border-box', background: C.bg,
+                border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 14px',
+                color: C.text, fontSize: 13, fontFamily: fn, outline: 'none',
+              }}
+            />
+          </div>
+          {code && code !== '—' && (
+            <button
+              type="button"
+              onClick={() => {
+                const origin = typeof window !== 'undefined' && window.location.origin.startsWith('http')
+                  ? window.location.origin
+                  : 'https://msg-app-mu.vercel.app';
+                const q = new URLSearchParams();
+                q.set('gym', code);
+                q.set('demoName', name || gymName || 'Gym');
+                if (/^#[0-9a-fA-F]{6}$/.test(brandAccent.trim())) q.set('demoAccent', brandAccent.trim().toUpperCase());
+                if (brandTagline.trim()) q.set('demoTagline', brandTagline.trim());
+                if (/^https?:\/\//i.test(brandLogoUrl.trim())) q.set('demoLogo', brandLogoUrl.trim());
+                const previewUrl = `${origin}/?${q.toString()}`;
+                navigator.clipboard.writeText(previewUrl).catch(() => {});
+                setCopiedPreviewLink(true);
+                setTimeout(() => setCopiedPreviewLink(false), 2200);
+              }}
+              style={{
+                width: '100%', padding: '12px', borderRadius: 12,
+                background: copiedPreviewLink ? C.green : C.s2,
+                border: `1px solid ${copiedPreviewLink ? C.green : C.border}`,
+                color: copiedPreviewLink ? '#111' : C.text,
+                fontFamily: fb, fontWeight: 700, fontSize: 13, cursor: 'pointer',
+              }}
+            >
+              {copiedPreviewLink ? 'Preview Link Copied!' : 'Copy Branded Preview Link'}
+            </button>
+          )}
+        </div>
+
         <button onClick={handleSave} disabled={loading} style={{
           width: '100%', padding: '16px', background: saved ? C.green : C.text,
           border: 'none', borderRadius: 16, color: C.bg, fontFamily: fb, fontWeight: 700,
@@ -590,6 +978,23 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           </div>
         );
       })()}
+
+      {showFormPrint && /^https?:\/\//i.test(googleFormUrl.trim()) && (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 9999, background: '#fff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif', padding: 24 }}>
+          <h2 style={{ color: '#111', marginBottom: 6 }}>{name || gymName}</h2>
+          <p style={{ color: '#555', fontSize: 15, marginBottom: 20 }}>New Member? Scan to Register</p>
+          <img src={`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(googleFormUrl.trim())}`} style={{ width: 280, height: 280 }} alt="Google Form QR" />
+          <p style={{ marginTop: 18, fontSize: 12, color: '#666', wordBreak: 'break-all', textAlign: 'center', maxWidth: 320 }}>{googleFormUrl.trim()}</p>
+          <div style={{ display: 'flex', gap: 12, marginTop: 32 }}>
+            <button onClick={() => setShowFormPrint(false)} style={{ padding: '12px 22px', borderRadius: 12, background: '#111', color: '#fff', border: 'none', cursor: 'pointer', fontWeight: 'bold', fontSize: 14 }}>
+              ← Close
+            </button>
+            <button onClick={() => window.print()} style={{ padding: '12px 22px', borderRadius: 12, background: '#E53935', color: '#fff', border: 'none', cursor: 'pointer', fontWeight: 'bold', fontSize: 14, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <PrinterIcon size={15} color="#fff" />Print
+            </button>
+          </div>
+        </div>
+      )}
 
       {showPrintView && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 9999, background: '#fff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif' }}>

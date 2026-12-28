@@ -21,6 +21,7 @@ export default function WalkInJoinPage({ code }) {
   const [phone, setPhone] = useState('');
   const [planId, setPlanId] = useState('');
   const [startDate, setStartDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [whatsappOptIn, setWhatsappOptIn] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
 
@@ -78,6 +79,7 @@ export default function WalkInJoinPage({ code }) {
           phone: digits,
           planId: selectedPlan.id,
           startDate,
+          whatsappOptIn,
         }),
       });
       const data = await r.json().catch(() => ({}));
@@ -166,6 +168,12 @@ export default function WalkInJoinPage({ code }) {
 
         {/* Receipt Summary */}
         <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 18, padding: 18, marginBottom: 16 }}>
+          {registration.memberCode && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: `1px solid ${C.border}` }}>
+              <span style={{ fontSize: 13, color: C.sub }}>Member ID</span>
+              <strong style={{ fontSize: 14, fontFamily: fb, color: C.accent }}>{registration.memberCode}</strong>
+            </div>
+          )}
           <div style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: `1px solid ${C.border}` }}>
             <span style={{ fontSize: 13, color: C.sub }}>Member Name</span>
             <strong style={{ fontSize: 14, fontFamily: fb }}>{name.trim()}</strong>
@@ -380,6 +388,16 @@ export default function WalkInJoinPage({ code }) {
             </div>
           </div>
         </div>
+
+        <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, marginBottom: 16, cursor: 'pointer', fontSize: 12, color: C.sub, lineHeight: 1.45 }}>
+          <input
+            type="checkbox"
+            checked={whatsappOptIn}
+            onChange={(e) => setWhatsappOptIn(e.target.checked)}
+            style={{ marginTop: 2, accentColor: C.accent, width: 16, height: 16, flexShrink: 0 }}
+          />
+          <span>I agree to receive membership renewal reminders on WhatsApp. Reply STOP to opt out.</span>
+        </label>
 
         {formError && (
           <div style={{ background: C.red + '18', border: `1px solid ${C.red}44`, borderRadius: 10, padding: '10px 12px', fontSize: 12, color: C.red, marginBottom: 14 }}>

@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, lazy, Suspense, Component } from 'react';
 import { flushSync } from 'react-dom';
 import { THEMES, C, fn, applyThemeVars } from './shared/theme.js';
+import { getBrandConfig, applyBrandOverrides, clearDemoPreview } from './shared/brand.js';
 import {
   AnimatedWarning,
   AnimatedSignal,
@@ -18,6 +19,8 @@ import {
   serverTimestamp,
   findGymByOwnerUid,
   findMemberRecordsByUid,
+  getGymByCode,
+  createMemberDoc,
   loadMemberCloudState,
   saveMemberCloudState,
 } from './shared/firebase.js';
@@ -87,6 +90,7 @@ const save = (key, val) => { try { localStorage.setItem(key, JSON.stringify(val)
 // Root: MSG – role-based router
 // ────────────────────────────────────────────────────────────────────────────
 export default function MSG() {
+  const brand = getBrandConfig();
   // ── Theme ──────────────────────────────────────────────────────────────────
   const [darkMode, setDarkMode] = useState(() => load('msg_dark', true));
 
@@ -98,16 +102,18 @@ export default function MSG() {
       // View Transition API: snapshots old frame, runs synchronous render,
       // then compositor cross-fades old → new at 60/120fps.
       document.startViewTransition(() => {
-        applyThemeVars(nextTheme);
         Object.assign(C, nextTheme);
+        applyBrandOverrides(C);
+        applyThemeVars(C);
         save('msg_dark', next);
         flushSync(() => {
           setDarkMode(next);
         });
       });
     } else {
-      applyThemeVars(nextTheme);
       Object.assign(C, nextTheme);
+      applyBrandOverrides(C);
+      applyThemeVars(C);
       save('msg_dark', next);
       setDarkMode(next);
     }
@@ -115,6 +121,7 @@ export default function MSG() {
 
   // Sync body background and theme-color meta on mount + theme change
   useEffect(() => {
+    applyBrandOverrides(C);
     applyThemeVars(C);
     document.body.style.background = C.bg;
     document.documentElement.style.background = C.bg;
@@ -556,6 +563,44 @@ export default function MSG() {
         }
 
         // Confirmed: user doc exists in Firestore, but definitely has no gym
+        const activeBrand = getBrandConfig();
+        if (activeBrand.lockedGymCode && !activeBrand.isDemoPreview) {
+          try {
+            const targetGym = await getGymByCode(activeBrand.lockedGymCode);
+            if (targetGym?.id) {
+              const db = await getFBFirestore();
+              await setUserDoc(uid, {
+                uid,
+                name: updatedUser.name || '',
+                email: updatedUser.email || '',
+                photo: updatedUser.photo || null,
+                role: 'member',
+                gymId: targetGym.id,
+                joinCode: activeBrand.lockedGymCode,
+                joinedAt: serverTimestamp(),
+                lastActiveAt: serverTimestamp(),
+              }, true);
+              await Promise.all([
+                createMemberDoc(targetGym.id, uid, {
+                  name: updatedUser.name || '',
+                  email: updatedUser.email || '',
+                  phone: '',
+                  role: 'member',
+                }),
+                db.doc(`gyms/${targetGym.id}/member_codes/${uid.slice(0, 6).toUpperCase()}`).set({ uid }),
+              ]);
+              setGymId(targetGym.id); save('msg_gym_id', targetGym.id);
+              setRole('member'); save('msg_role', 'member');
+              setGymName(targetGym.name || activeBrand.appName || '');
+              save('msg_gym_name', targetGym.name || activeBrand.appName || '');
+              setAuthStatus('ready');
+              profileResolvingRef.current = false;
+              return;
+            }
+          } catch (autoJoinErr) {
+            console.warn('[MSG Brand] Locked gym auto-join failed:', autoJoinErr?.message || autoJoinErr);
+          }
+        }
         setGymId(null); save('msg_gym_id', null);
         setGymName(''); save('msg_gym_name', '');
         setAuthStatus('needs_onboarding');
@@ -617,8 +662,47 @@ export default function MSG() {
         return;
       }
 
-      // Automatically initialize new member profile & proceed directly to onboarding
+      // Automatically initialize new member profile & proceed directly to onboarding (or auto-join locked white-label gym)
       console.log(`[MSG Auth] Initializing new member profile for ${uid}`);
+      const activeBrandNew = getBrandConfig();
+      if (activeBrandNew.lockedGymCode && !activeBrandNew.isDemoPreview) {
+        try {
+          const targetGym = await getGymByCode(activeBrandNew.lockedGymCode);
+          if (targetGym?.id) {
+            const db = await getFBFirestore();
+            await setUserDoc(uid, {
+              uid,
+              name: userObj.name || userObj.email?.split('@')[0] || 'Member',
+              email: userObj.email || '',
+              photo: userObj.photo || null,
+              role: 'member',
+              gymId: targetGym.id,
+              joinCode: activeBrandNew.lockedGymCode,
+              joinedAt: serverTimestamp(),
+              createdAt: serverTimestamp(),
+              lastActiveAt: serverTimestamp(),
+            }, true);
+            await Promise.all([
+              createMemberDoc(targetGym.id, uid, {
+                name: userObj.name || userObj.email?.split('@')[0] || 'Member',
+                email: userObj.email || '',
+                phone: '',
+                role: 'member',
+              }),
+              db.doc(`gyms/${targetGym.id}/member_codes/${uid.slice(0, 6).toUpperCase()}`).set({ uid }),
+            ]);
+            setGymId(targetGym.id); save('msg_gym_id', targetGym.id);
+            setRole('member'); save('msg_role', 'member');
+            setGymName(targetGym.name || activeBrandNew.appName || '');
+            save('msg_gym_name', targetGym.name || activeBrandNew.appName || '');
+            setAuthStatus('ready');
+            profileResolvingRef.current = false;
+            return;
+          }
+        } catch (autoJoinErr) {
+          console.warn('[MSG Brand] Locked gym auto-join failed:', autoJoinErr?.message || autoJoinErr);
+        }
+      }
       await setUserDoc(uid, {
         uid,
         name: userObj.name || userObj.email?.split('@')[0] || 'Member',
@@ -974,12 +1058,14 @@ export default function MSG() {
   );
 
   // 6. Role-based routing
+  const effectiveGymName = brand.isDemoPreview && brand.appName ? brand.appName : gymName;
+
   const appContent = (() => {
     if (role === 'owner') return (
       <ErrorBoundary C={C} fn={fn} onRetry={() => { /* just reset error state — don't clear gymId */ }}>
         <OwnerDashboard
           gymId={gymId}
-          gymName={gymName}
+          gymName={effectiveGymName}
           user={user}
           onLogout={handleLogout}
           darkMode={darkMode}
@@ -1003,7 +1089,7 @@ export default function MSG() {
         <MemberApp
           user={user}
           gymId={gymId}
-          gymName={gymName}
+          gymName={effectiveGymName}
           darkMode={darkMode}
           onToggleTheme={toggleTheme}
           onLogout={handleLogout}
@@ -1018,6 +1104,30 @@ export default function MSG() {
 
   return (
     <>
+      {brand.isDemoPreview && (
+        <div style={{
+          position: 'fixed', top: 'calc(env(safe-area-inset-top, 0px) + 8px)',
+          left: '50%', transform: 'translateX(-50%)', zIndex: 9998,
+          background: 'rgba(18, 18, 22, 0.94)', border: `1px solid ${C.accent}66`,
+          backdropFilter: 'blur(12px)', WebkitBackdropFilter: 'blur(12px)',
+          borderRadius: 20, padding: '5px 10px 5px 12px', display: 'flex', alignItems: 'center', gap: 8,
+          boxShadow: '0 4px 16px rgba(0,0,0,0.4)',
+        }}>
+          <span style={{ fontFamily: fn, fontSize: 11, fontWeight: 700, color: '#fff', whiteSpace: 'nowrap' }}>
+            Demo Preview: {brand.appName || effectiveGymName || 'Gym'}
+          </span>
+          <button
+            type="button"
+            onClick={clearDemoPreview}
+            style={{
+              background: C.accent, color: '#111', border: 'none', borderRadius: 12,
+              padding: '2px 8px', fontSize: 10, fontWeight: 800, cursor: 'pointer',
+            }}
+          >
+            Exit
+          </button>
+        </div>
+      )}
       {!isOnline && (
         <div style={{
           position: 'fixed', top: 'calc(env(safe-area-inset-top, 0px) + 8px)',
