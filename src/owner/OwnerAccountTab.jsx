@@ -5,7 +5,7 @@ import {
   CheckIcon,
 } from '../components/visuals/index.js';
 import { Card, Lbl, UserAvatar } from '../shared/primitives.jsx';
-import { updateUserDoc } from '../shared/firebase.js';
+import { updateUserDoc, deleteAccount } from '../shared/firebase.js';
 
 export default function OwnerAccountTab({ user, onLogout, onBack }) {
   const [name, setName] = useState(user?.name || 'Owner');
@@ -14,7 +14,26 @@ export default function OwnerAccountTab({ user, onLogout, onBack }) {
   });
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [deleteLoading, setDeleteLoading] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const fileRef = useRef(null);
+
+  const handleDeleteAccount = async () => {
+    if (deleteConfirm !== 'DELETE' || deleteLoading) return;
+    setDeleteLoading(true);
+    setDeleteError('');
+    try {
+      await deleteAccount();
+      setShowDeleteModal(false);
+      onLogout?.();
+    } catch (e) {
+      setDeleteError(e?.message || 'Failed to delete account.');
+    } finally {
+      setDeleteLoading(false);
+    }
+  };
 
   const handlePhotoChange = (e) => {
     const file = e.target.files?.[0];
@@ -154,8 +173,38 @@ export default function OwnerAccountTab({ user, onLogout, onBack }) {
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
             Log Out
           </button>
+
+          <button onClick={() => { setDeleteConfirm(''); setDeleteError(''); setShowDeleteModal(true); }} style={{
+            width: '100%', padding: '14px', background: 'none',
+            border: `1px dashed ${C.red}55`, borderRadius: 16, color: C.red,
+            fontFamily: fb, fontWeight: 700, fontSize: 13, cursor: 'pointer',
+            marginTop: 8,
+          }}>
+            Delete Account
+          </button>
         </div>
       </div>
+      {showDeleteModal && (
+        <div className="msg-apple-backdrop" style={{ position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,0.8)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+          <div className="msg-apple-dialog" style={{ background: C.s1, border: `1px solid ${C.red}55`, borderRadius: 20, padding: 22, width: '100%', maxWidth: 340 }}>
+            <div style={{ fontFamily: fb, fontSize: 18, fontWeight: 800, color: C.red, marginBottom: 8 }}>Delete Account?</div>
+            <div style={{ fontSize: 13, color: C.sub, lineHeight: 1.5, marginBottom: 14 }}>Type <strong style={{ color: C.text }}>DELETE</strong> to permanently remove your owner login. Active gym members must be removed first.</div>
+            <input
+              value={deleteConfirm}
+              onChange={e => setDeleteConfirm(e.target.value.toUpperCase())}
+              placeholder="DELETE"
+              style={{ width: '100%', boxSizing: 'border-box', background: C.bg, border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 14px', color: C.text, fontSize: 14, fontFamily: fb, marginBottom: 12 }}
+            />
+            {deleteError && <div style={{ fontSize: 12, color: C.red, marginBottom: 10 }}>{deleteError}</div>}
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button onClick={() => setShowDeleteModal(false)} style={{ flex: 1, padding: 12, borderRadius: 12, background: C.bg, border: `1px solid ${C.border}`, color: C.text, fontFamily: fb, fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>Cancel</button>
+              <button onClick={handleDeleteAccount} disabled={deleteConfirm !== 'DELETE' || deleteLoading} style={{ flex: 1, padding: 12, borderRadius: 12, background: C.red, border: 'none', color: '#fff', fontFamily: fb, fontWeight: 700, fontSize: 13, opacity: deleteConfirm !== 'DELETE' || deleteLoading ? 0.5 : 1, cursor: deleteConfirm !== 'DELETE' || deleteLoading ? 'not-allowed' : 'pointer' }}>
+                {deleteLoading ? 'Deleting...' : 'Confirm'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

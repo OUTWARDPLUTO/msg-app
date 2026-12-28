@@ -1,0 +1,51 @@
+name: CI Tests & Build
+
+on:
+  push:
+    branches:
+      - main
+      - native-android-dev
+  pull_request:
+    branches:
+      - main
+      - native-android-dev
+
+jobs:
+  verify:
+    name: Unit, Rules, Syntax & Production Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 21 (Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Check Cloud Functions Syntax
+        run: node --check functions/index.js
+
+      - name: Run Unit & Server Security Tests
+        run: npm run test:unit
+
+      - name: Run Firestore Security Rules Tests
+        run: npm run test:rules
+
+      - name: Build Production Bundle
+        env:
+          VITE_FIREBASE_API_KEY: "AIzaSyDhFd7sd_qioRmGoWgOkJweDkvqgMUKznE"
+          VITE_GOOGLE_CLIENT_ID: "924373588150-g5hhp1hiu6db6tduir3fr9ekfqkavhir.apps.googleusercontent.com"
+          VITE_API_URL: "https://msg-app-7pco.onrender.com"
+        run: npm run build

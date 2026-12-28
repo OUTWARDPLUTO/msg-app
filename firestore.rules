@@ -81,11 +81,20 @@ service cloud.firestore {
       match /notifPrefs/{docId} { allow read, write: if isUser(uid); }
     }
 
+    // ── Gym Code Lookup (single-doc get only; prevents cross-tenant gym enumeration) ──
+    match /gymCodes/{code} {
+      allow get:    if isAuth();
+      allow list:   if false;
+      allow create, update: if isOwnerOf(request.resource.data.gymId) &&
+                               code == gymDoc(request.resource.data.gymId).gymCode &&
+                               request.resource.data.keys().hasOnly(['gymId', 'name']);
+      allow delete: if false;
+    }
+
     // ── Gyms ──────────────────────────────────────────────────────────────────
-    // NOTE (known risk, see audit report): any signed-in user can still read gym docs
-    // (needed today for join-by-code lookup). Planned fix: gymCodes/{code} lookup + server check-in.
+    // Strictly tenant-scoped: members/owners of the gym, or the ownerUid (for self-heal).
     match /gyms/{gymId} {
-      allow read:   if isAuth();
+      allow read:   if isMemberOf(gymId) || isOwnerOf(gymId) || (isAuth() && resource.data.ownerUid == request.auth.uid);
       allow create: if isAuth() &&
                        request.resource.data.ownerUid == request.auth.uid &&
                        request.resource.data.plan == 'free' &&
@@ -111,6 +120,18 @@ service cloud.firestore {
       }
       match /membershipEvents/{eventId} {
         allow read, write: if isOwnerOf(gymId);
+      }
+      // Immutable revenue ledger for owner-recorded membership payments
+      match /payments/{paymentId} {
+        allow read:   if isOwnerOf(gymId);
+        allow create: if isOwnerOf(gymId) &&
+                         request.resource.data.gymId == gymId &&
+                         request.resource.data.amount is number &&
+                         request.resource.data.amount > 0 &&
+                         request.resource.data.date is string &&
+                         request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
       }
 
       // Trainer applications. Owner approves/rejects; trainers can never self-approve.
@@ -192,7 +213,15 @@ service cloud.firestore {
     // ── Attendance ────────────────────────────────────────────────────────────
     // One document per member per UTC day (id = uid_date) => duplicates and races are impossible,
     // timestamps are server-assigned and the date can't be back-dated.
-    // NOTE: QR/GPS verification is still client-side (see audit report: needs a callable function).
+    // When a gym enables QR or GPS verification, members MUST check in via POST /api/checkin
+    // (Admin SDK bypasses rules). Manual staff check-ins remain allowed.
+    function gymRequiresVerifiedCheckIn(gymId) {
+      let g = gymDoc(gymId);
+      return ('settings' in g) && (
+        (('useQr' in g.settings) && g.settings.useQr == true) ||
+        (('useGps' in g.settings) && g.settings.useGps == true)
+      );
+    }
     match /attendance/{gymId}/logs/{logId} {
       allow read:   if isStaffOf(gymId) || (isMemberOf(gymId) && resource.data.uid == request.auth.uid);
       allow create: if request.resource.data.gymId == gymId &&
@@ -200,6 +229,7 @@ service cloud.firestore {
                        request.resource.data.checkedInAt == request.time &&
                        logId == request.resource.data.uid + '_' + request.resource.data.date && (
                          (isMemberOf(gymId) && isUser(request.resource.data.uid) &&
+                          !gymRequiresVerifiedCheckIn(gymId) &&
                           request.resource.data.keys().hasOnly(['uid', 'gymId', 'date', 'checkedInAt'])) ||
                          (isStaffOf(gymId) &&
                           request.resource.data.keys().hasOnly(['uid', 'gymId', 'date', 'checkedInAt', 'name', 'manual', 'recordedBy'])));

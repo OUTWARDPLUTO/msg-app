@@ -336,7 +336,28 @@ function NotificationSettings({ uid }) {
 }
 
 // ─── Settings Screen ──────────────────────────────────────────────────────────
-export default function SettingsScreen({ onClose, onResetDiet, onResetWorkout, darkMode, onToggleTheme, user }) {
+export default function SettingsScreen({ onClose, onResetDiet, onResetWorkout, darkMode, onToggleTheme, user, onLogout }) {
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [deleteLoading, setDeleteLoading] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+
+  const handleDeleteAccount = async () => {
+    if (deleteConfirm !== 'DELETE' || deleteLoading) return;
+    setDeleteLoading(true);
+    setDeleteError('');
+    try {
+      const { deleteAccount } = await import('../shared/firebase.js');
+      await deleteAccount();
+      setShowDeleteModal(false);
+      onClose?.();
+      onLogout?.();
+    } catch (err) {
+      setDeleteError(err?.message || 'Failed to delete account. Please try again.');
+    } finally {
+      setDeleteLoading(false);
+    }
+  };
   const [settings, setSettings] = useState({
     units: 'kg', notifications: true, workoutReminder: true, mealReminder: false,
     darkMode: true, autoTimer: true, showMicros: true, weekStart: 'Mon',
@@ -429,10 +450,42 @@ export default function SettingsScreen({ onClose, onResetDiet, onResetWorkout, d
             <button onClick={() => { onResetDiet(); onClose(); }} style={{ width: '100%', background: C.orange + '18', border: `1px solid ${C.orange}44`, borderRadius: 10, padding: '11px', color: C.orange, fontFamily: fb, fontWeight: 700, fontSize: 12, letterSpacing: '0.06em', textTransform: 'uppercase', cursor: 'pointer' }}><span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}><UndoIcon size={13} color={C.orange} />Reset &amp; Reconfigure</span></button>
           </div>
         </div>
+        {/* Account Deletion (Danger Zone) */}
+        <div style={{ marginBottom: 20 }}>
+          <div style={{ color: C.red, fontSize: 10, fontFamily: fb, fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', padding: '0 0 10px' }}>DANGER ZONE</div>
+          <div style={{ background: C.red + '0E', border: `1px solid ${C.red}33`, borderRadius: 14, padding: '14px 16px' }}>
+            <div style={{ fontSize: 14, color: C.text, fontWeight: 600, marginBottom: 4 }}>Delete Account</div>
+            <div style={{ fontSize: 12, color: C.sub, marginBottom: 14, lineHeight: 1.5 }}>Permanently deletes your login and removes personal details from your gym record. This cannot be undone.</div>
+            <button onClick={() => { setDeleteConfirm(''); setDeleteError(''); setShowDeleteModal(true); }} style={{ width: '100%', background: C.red + '20', border: `1px solid ${C.red}55`, borderRadius: 10, padding: '11px', color: C.red, fontFamily: fb, fontWeight: 700, fontSize: 12, letterSpacing: '0.06em', textTransform: 'uppercase', cursor: 'pointer' }}>
+              Delete My Account
+            </button>
+          </div>
+        </div>
         <div style={{ marginTop: 8, padding: '12px 14px', background: C.s2, borderRadius: 12, border: `1px solid ${C.border}` }}>
           <div style={{ fontSize: 11, color: C.muted, textAlign: 'center', lineHeight: 1.5 }}>MSG v1.0 · Settings auto-saved</div>
         </div>
       </div>
+      {showDeleteModal && (
+        <div className="msg-apple-backdrop" style={{ position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,0.8)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+          <div className="msg-apple-dialog" style={{ background: C.s1, border: `1px solid ${C.red}55`, borderRadius: 20, padding: 22, width: '100%', maxWidth: 340 }}>
+            <div style={{ fontFamily: fb, fontSize: 18, fontWeight: 800, color: C.red, marginBottom: 8 }}>Delete Account?</div>
+            <div style={{ fontSize: 13, color: C.sub, lineHeight: 1.5, marginBottom: 14 }}>Type <strong style={{ color: C.text }}>DELETE</strong> below to permanently delete your account.</div>
+            <input
+              value={deleteConfirm}
+              onChange={e => setDeleteConfirm(e.target.value.toUpperCase())}
+              placeholder="DELETE"
+              style={{ width: '100%', boxSizing: 'border-box', background: C.bg, border: `1px solid ${C.border}`, borderRadius: 12, padding: '12px 14px', color: C.text, fontSize: 14, fontFamily: fb, marginBottom: 12 }}
+            />
+            {deleteError && <div style={{ fontSize: 12, color: C.red, marginBottom: 10 }}>{deleteError}</div>}
+            <div style={{ display: 'flex', gap: 10 }}>
+              <button onClick={() => setShowDeleteModal(false)} style={{ flex: 1, padding: 12, borderRadius: 12, background: C.bg, border: `1px solid ${C.border}`, color: C.text, fontFamily: fb, fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>Cancel</button>
+              <button onClick={handleDeleteAccount} disabled={deleteConfirm !== 'DELETE' || deleteLoading} style={{ flex: 1, padding: 12, borderRadius: 12, background: C.red, border: 'none', color: '#fff', fontFamily: fb, fontWeight: 700, fontSize: 13, opacity: deleteConfirm !== 'DELETE' || deleteLoading ? 0.5 : 1, cursor: deleteConfirm !== 'DELETE' || deleteLoading ? 'not-allowed' : 'pointer' }}>
+                {deleteLoading ? 'Deleting...' : 'Confirm'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </ModalShell>
   );
 }

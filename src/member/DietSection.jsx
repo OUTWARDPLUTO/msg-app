@@ -681,69 +681,73 @@ export default function DietSection({ dietGoal, setDietGoal, mealLog, setMealLog
     const local = parseEntry(q);
     if (local) { setMealLog(p => [local, ...p]); setLoading(false); return; }
 
-    // ── USDA FDC API lookup (if Local fails) ──────────────────────────────────
-    const USDA_KEY = import.meta.env.VITE_USDA_KEY || 'ATtDYsthmzyhhMbNg6b7Wca8DkNVWYyKjDW1m1Xk';
-    const USDA_NUTRIENT_MAP = {
-      1008: 'calories', 1003: 'protein', 1005: 'carbs', 1004: 'fat',
-      1079: 'fiber', 1093: 'sodium', 1092: 'potassium', 1087: 'calcium',
-      1089: 'iron', 1106: 'vitaminA', 1178: 'vitaminB12', 1162: 'vitaminC',
-      1114: 'vitaminD', 1109: 'vitaminE', 1090: 'magnesium', 1095: 'zinc',
-    };
-    // ── OpenFoodFacts API lookup (Free, no key needed) ───────────────────────
+    // ── Nutrition lookup via authenticated backend proxy (keeps USDA key off client) ─
     try {
       const gramsMatch = q.match(/(\d+\.?\d*)\s*g(?:ram)?s?\b/i);
       const scaleFactor = gramsMatch ? parseFloat(gramsMatch[1]) / 100 : 1;
       const searchTerm = q.replace(/\d+\.?\d*\s*g(?:ram)?s?\b/gi, '').trim() || q;
 
-      let fetchUrl = '';
-      if (USDA_KEY) {
-        fetchUrl = `https://api.nal.usda.gov/fdc/v1/foods/search?query=${encodeURIComponent(searchTerm)}&api_key=${USDA_KEY}&dataType=Foundation,SR%20Legacy,Branded&pageSize=1`;
-      } else {
-        fetchUrl = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchTerm)}&search_simple=1&action=process&json=1&page_size=1`;
-      }
-
-      const resp = await fetch(fetchUrl);
-      if (resp.ok) {
-        const data = await resp.json();
-        
-        if (USDA_KEY && data.foods?.[0]) {
-          const food = data.foods[0];
-          const nutrients = {};
-          (food.foodNutrients || []).forEach(n => {
-            const key = USDA_NUTRIENT_MAP[n.nutrientId];
-            if (key) nutrients[key] = Math.round((n.value || 0) * scaleFactor * 10) / 10;
-          });
-          if (nutrients.calories) {
+      const { getAuthToken } = await import('../shared/firebase.js');
+      const token = await getAuthToken();
+      let handled = false;
+      if (token) {
+        const resp = await fetch(`${API_URL}/api/nutrition/search?q=${encodeURIComponent(searchTerm)}`, {
+          headers: { 'Authorization': `Bearer ${token}` },
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data.source === 'USDA' && data.food?.nutrients?.calories) {
+            const raw = data.food.nutrients;
+            const scaled = {};
+            Object.keys(raw).forEach(k => { scaled[k] = Math.round((raw[k] || 0) * scaleFactor * 10) / 10; });
             setMealLog(p => [{
-              name: `${food.description}${gramsMatch ? ` (${gramsMatch[1]}g)` : ''}`,
-              calories: Math.round(nutrients.calories || 0),
-              protein: nutrients.protein || 0,
-              carbs: nutrients.carbs || 0,
-              fat: nutrients.fat || 0,
-              fiber: nutrients.fiber || 0,
-              sodium: nutrients.sodium || 0,
+              name: `${data.food.description}${gramsMatch ? ` (${gramsMatch[1]}g)` : ''}`,
+              calories: Math.round(scaled.calories || 0),
+              protein: scaled.protein || 0,
+              carbs: scaled.carbs || 0,
+              fat: scaled.fat || 0,
+              fiber: scaled.fiber || 0,
+              sodium: scaled.sodium || 0,
               source: 'USDA',
             }, ...p]);
-            setLoading(false);
-            return;
-          }
-        } else if (!USDA_KEY && data.products?.[0]) {
-          const product = data.products[0];
-          const nut = product.nutriments || {};
-          if (nut['energy-kcal_100g']) {
+            handled = true;
+          } else if (data.source === 'OFF' && data.product?.nutriments?.['energy-kcal_100g']) {
+            const nut = data.product.nutriments;
             setMealLog(p => [{
-              name: `${product.product_name || searchTerm}${gramsMatch ? ` (${gramsMatch[1]}g)` : ''}`,
+              name: `${data.product.product_name || searchTerm}${gramsMatch ? ` (${gramsMatch[1]}g)` : ''}`,
               calories: Math.round((nut['energy-kcal_100g'] || 0) * scaleFactor),
               protein: Math.round((nut['proteins_100g'] || 0) * scaleFactor * 10) / 10,
               carbs: Math.round((nut['carbohydrates_100g'] || 0) * scaleFactor * 10) / 10,
               fat: Math.round((nut['fat_100g'] || 0) * scaleFactor * 10) / 10,
               fiber: Math.round((nut['fiber_100g'] || 0) * scaleFactor * 10) / 10,
-              sodium: Math.round((nut['sodium_100g'] || 0) * 1000 * scaleFactor), // OpenFoodFacts is in g, convert to mg
+              sodium: Math.round((nut['sodium_100g'] || 0) * 1000 * scaleFactor),
               source: 'OpenFoodFacts',
             }, ...p]);
-            setLoading(false);
-            return;
+            handled = true;
           }
+        }
+      }
+      if (handled) { setLoading(false); return; }
+
+      // Offline / proxy-unavailable keyless fallback to OpenFoodFacts
+      const offResp = await fetch(`https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchTerm)}&search_simple=1&action=process&json=1&page_size=1`);
+      if (offResp.ok) {
+        const offData = await offResp.json();
+        const product = offData.products?.[0];
+        const nut = product?.nutriments || {};
+        if (nut['energy-kcal_100g']) {
+          setMealLog(p => [{
+            name: `${product.product_name || searchTerm}${gramsMatch ? ` (${gramsMatch[1]}g)` : ''}`,
+            calories: Math.round((nut['energy-kcal_100g'] || 0) * scaleFactor),
+            protein: Math.round((nut['proteins_100g'] || 0) * scaleFactor * 10) / 10,
+            carbs: Math.round((nut['carbohydrates_100g'] || 0) * scaleFactor * 10) / 10,
+            fat: Math.round((nut['fat_100g'] || 0) * scaleFactor * 10) / 10,
+            fiber: Math.round((nut['fiber_100g'] || 0) * scaleFactor * 10) / 10,
+            sodium: Math.round((nut['sodium_100g'] || 0) * 1000 * scaleFactor),
+            source: 'OpenFoodFacts',
+          }, ...p]);
+          setLoading(false);
+          return;
         }
       }
     } catch (_) { }

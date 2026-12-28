@@ -29,6 +29,7 @@ beforeEach(async () => {
     const seed = async (p, d) => setDoc(doc(db, p), d);
     await seed('gyms/gymA', { ownerUid: 'alice', name: 'Gym A', gymCode: 'AAAAAA', plan: 'monthly', settings: {} });
     await seed('gyms/gymB', { ownerUid: 'bob', name: 'Gym B', gymCode: 'BBBBBB', plan: 'monthly', settings: {} });
+    await seed('gymCodes/BBBBBB', { gymId: 'gymB', name: 'Gym B' });
     await seed('users/alice', { uid: 'alice', role: 'owner', gymId: 'gymA' });
     await seed('users/bob', { uid: 'bob', role: 'owner', gymId: 'gymB' });
     await seed('users/carol', { uid: 'carol', role: 'member', gymId: 'gymA' });
@@ -188,4 +189,38 @@ test('server-only collections are locked', async () => {
   await assertFails(setDoc(doc(as('alice'), 'idempotency/x'), { a: 1 }));
   await assertFails(setDoc(doc(as('alice'), 'paymentOrders/x'), { a: 1 }));
   await assertFails(setDoc(doc(as('alice'), 'notifDelivery/gymA/logs/x'), { a: 1 }));
+});
+
+// ─── Phase 2: Gym read isolation, gymCodes, verified check-in, payments ledger ──
+test('non-members cannot read another gym doc; owner self-heal query still works', async () => {
+  await assertFails(getDoc(doc(as('mallory'), 'gyms/gymB')));
+  await assertFails(getDoc(doc(as('carol'), 'gyms/gymB')));
+  await assertSucceeds(getDocs(query(collection(as('alice'), 'gyms'), where('ownerUid', '==', 'alice'))));
+});
+test('gymCodes allows single get, forbids list, owner-only write for own code', async () => {
+  await assertSucceeds(getDoc(doc(as('mallory'), 'gymCodes/BBBBBB')));
+  await assertFails(getDocs(collection(as('mallory'), 'gymCodes')));
+  await assertSucceeds(setDoc(doc(as('alice'), 'gymCodes/AAAAAA'), { gymId: 'gymA', name: 'Gym A' }));
+  await assertFails(setDoc(doc(as('alice'), 'gymCodes/BBBBBB'), { gymId: 'gymB', name: 'Hijack' }));
+  await assertFails(setDoc(doc(as('alice'), 'gymCodes/WRONG1'), { gymId: 'gymA', name: 'Gym A' }));
+});
+test('when QR or GPS is enabled, direct member check-in is denied while staff manual check-in works', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await updateDoc(doc(ctx.firestore(), 'gyms/gymA'), { 'settings.useQr': true });
+  });
+  await assertFails(setDoc(doc(as('carol'), `attendance/gymA/logs/carol_${today}`), {
+    uid: 'carol', gymId: 'gymA', date: today, checkedInAt: serverTimestamp(),
+  }));
+  await assertSucceeds(setDoc(doc(as('alice'), `attendance/gymA/logs/carol_${today}`), {
+    uid: 'carol', gymId: 'gymA', name: 'Carol', date: today, checkedInAt: serverTimestamp(), manual: true, recordedBy: 'alice',
+  }));
+});
+test('payments ledger is owner-only create/read and strictly immutable', async () => {
+  const pay = { gymId: 'gymA', amount: 1500, date: today, memberUid: 'carol', createdAt: serverTimestamp() };
+  await assertSucceeds(setDoc(doc(as('alice'), 'gyms/gymA/payments/p1'), pay));
+  await assertSucceeds(getDoc(doc(as('alice'), 'gyms/gymA/payments/p1')));
+  await assertFails(updateDoc(doc(as('alice'), 'gyms/gymA/payments/p1'), { amount: 1 }));
+  await assertFails(deleteDoc(doc(as('alice'), 'gyms/gymA/payments/p1')));
+  await assertFails(getDoc(doc(as('carol'), 'gyms/gymA/payments/p1')));
+  await assertFails(setDoc(doc(as('bob'), 'gyms/gymA/payments/p2'), pay));
 });

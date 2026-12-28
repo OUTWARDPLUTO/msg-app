@@ -418,6 +418,8 @@ function MembersView({ gymId, initialFilter }) {
 function AssignPlanModal({ gymId, member, plans, onSave, onClose }) {
   const [selectedPlan, setSelectedPlan] = useState(member.membershipPlanId || '');
   const [startDate, setStartDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [recordPayment, setRecordPayment] = useState(true);
+  const [payMethod, setPayMethod] = useState('Cash');
   const [saving, setSaving] = useState(false);
 
   const plan = plans.find(p => p.id === selectedPlan);
@@ -439,6 +441,20 @@ function AssignPlanModal({ gymId, member, plans, onSave, onClose }) {
         updatedAt: serverTimestamp(),
       };
       await db.doc(`members/${gymId}_${member.uid}`).update(updates);
+      if (recordPayment && Number(plan.price) > 0) {
+        const today = new Date().toISOString().split('T')[0];
+        await db.collection(`gyms/${gymId}/payments`).add({
+          gymId,
+          memberUid: member.uid,
+          memberName: member.name || 'Member',
+          planId: plan.id,
+          planName: plan.name,
+          amount: Number(plan.price),
+          method: payMethod,
+          date: today,
+          createdAt: serverTimestamp(),
+        });
+      }
       onSave({ ...member, ...updates, membershipEndDate: end });
     } catch (e) { console.warn(e); }
     setSaving(false);
@@ -497,6 +513,31 @@ function AssignPlanModal({ gymId, member, plans, onSave, onClose }) {
                 </div>
               )}
             </div>
+
+            {plan && Number(plan.price) > 0 && (
+              <div style={{ background: C.bg, border: `1px solid ${C.border}`, borderRadius: 16, padding: '14px 16px' }}>
+                <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', gap: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 700, color: C.text }}>Record Payment (₹{Number(plan.price).toLocaleString('en-IN')})</div>
+                    <div style={{ fontSize: 11, fontFamily: fn, color: C.sub, marginTop: 2 }}>Adds this sale to Revenue Analytics</div>
+                  </div>
+                  <input type="checkbox" checked={recordPayment} onChange={e => setRecordPayment(e.target.checked)} style={{ width: 18, height: 18, accentColor: C.accent }} />
+                </label>
+                {recordPayment && (
+                  <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+                    {['Cash', 'UPI', 'Card'].map(m => (
+                      <button key={m} type="button" onClick={() => setPayMethod(m)} style={{
+                        flex: 1, padding: '8px 6px', borderRadius: 10, cursor: 'pointer',
+                        background: payMethod === m ? C.accent + '20' : C.s1,
+                        border: `1px solid ${payMethod === m ? C.accent : C.border}`,
+                        color: payMethod === m ? C.accent : C.sub,
+                        fontSize: 12, fontFamily: fb, fontWeight: 700,
+                      }}>{m}</button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <button onClick={handleAssign} disabled={saving || !selectedPlan} style={{ width: '100%', padding: '16px', background: C.text, border: 'none', borderRadius: 16, color: C.bg, fontFamily: fb, fontWeight: 700, fontSize: 16, cursor: 'pointer', transition: 'all 0.2s ease', opacity: (!selectedPlan || saving) ? 0.5 : 1, marginTop: 12 }}>
               {saving ? 'Assigning…' : 'Assign & Activate'}

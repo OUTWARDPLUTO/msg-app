@@ -64,24 +64,57 @@ function makeLimiter() {
   };
 }
 
+/** Haversine distance in metres. */
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371e3;
+  const p1 = (lat1 * Math.PI) / 180;
+  const p2 = (lat2 * Math.PI) / 180;
+  const dp = ((lat2 - lat1) * Math.PI) / 180;
+  const dl = ((lon2 - lon1) * Math.PI) / 180;
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/** Tiny bounded TTL cache (max 200 entries). */
+function makeCache(ttlMs = 15 * 60 * 1000, maxEntries = 200) {
+  const map = new Map();
+  return {
+    get(key, t = Date.now()) {
+      const hit = map.get(key);
+      if (!hit) return undefined;
+      if (t - hit.at >= ttlMs) { map.delete(key); return undefined; }
+      return hit.val;
+    },
+    set(key, val, t = Date.now()) {
+      if (map.size >= maxEntries) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      map.set(key, { at: t, val });
+    },
+  };
+}
+
 /**
  * @param {object} deps
  * @param {object} deps.db            Firestore (Admin) instance or compatible fake
  * @param {(token:string)=>Promise<{uid:string}>} deps.verifyIdToken
+ * @param {(uid:string)=>Promise<void>} [deps.deleteAuthUser]
  * @param {object} deps.razorpay      { orders: { create(opts) } }
  * @param {object} deps.env           process.env-like
  * @param {Function} [deps.fetchFn]
  * @param {()=>number} [deps.now]
  */
-function createApp({ db, verifyIdToken, razorpay, env = process.env, fetchFn = globalThis.fetch, now = Date.now }) {
+function createApp({ db, verifyIdToken, deleteAuthUser, razorpay, env = process.env, fetchFn = globalThis.fetch, now = Date.now }) {
   const app = express();
   app.disable('x-powered-by');
   const allow = makeLimiter();
+  const proxyCache = makeCache();
 
   const origins = new Set([...DEFAULT_ORIGINS, ...String(env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean)]);
   app.use(cors({
     origin: (origin, cb) => cb(null, !origin || origins.has(origin)), // non-browser callers have no Origin
-    methods: ['GET', 'POST'],
+    methods: ['GET', 'POST', 'DELETE'],
     allowedHeaders: ['Content-Type', 'Authorization'],
     maxAge: 600,
   }));
@@ -175,6 +208,7 @@ function createApp({ db, verifyIdToken, razorpay, env = process.env, fetchFn = g
       const gymUpdate = { plan: order.plan, gymCode };
       if (!gym.qrToken) gymUpdate.qrToken = `join_${gymCode}_${crypto.randomBytes(8).toString('hex')}`;
       txn.update(gymRef, gymUpdate);
+      txn.set(db.doc(`gymCodes/${gymCode}`), { gymId: order.gymId, name: gym.name || '' }, { merge: true });
       return { gymCode, expiresAt, alreadyProcessed: false };
     });
   }
@@ -265,6 +299,231 @@ function createApp({ db, verifyIdToken, razorpay, env = process.env, fetchFn = g
     } finally { clearTimeout(timer); }
   });
 
+  // ── Gym code lookup (avoids exposing full gyms docs to non-members) ──────
+  app.post('/api/gyms/lookup', requireAuth, limit('gym-lookup', 10, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const raw = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
+      if (!/^[A-Z0-9]{6}$/.test(raw)) return res.status(400).json({ error: 'Invalid gym code format' });
+
+      const idxSnap = await db.doc(`gymCodes/${raw}`).get();
+      if (idxSnap.exists) {
+        const d = idxSnap.data();
+        return res.json({ id: d.gymId, name: d.name || '' });
+      }
+      const snap = await db.collection('gyms').where('gymCode', '==', raw).limit(1).get();
+      if (snap.empty) return res.status(404).json({ error: 'No gym found with that code' });
+      const gDoc = snap.docs[0];
+      const name = gDoc.data().name || '';
+      await db.doc(`gymCodes/${raw}`).set({ gymId: gDoc.id, name }, { merge: true }).catch(() => {});
+      res.json({ id: gDoc.id, name });
+    } catch (err) { handleErr(res, err, 'Gym lookup failed'); }
+  });
+
+  // ── Server-verified attendance check-in (QR & GPS enforced here) ──────────
+  app.post('/api/checkin', requireAuth, limit('checkin', 15, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const { gymId, qrToken = null, lat = null, lng = null } = req.body || {};
+      if (typeof gymId !== 'string' || !/^[A-Za-z0-9_-]{4,64}$/.test(gymId)) {
+        return res.status(400).json({ error: 'Invalid gymId' });
+      }
+
+      const [userSnap, gymSnap] = await Promise.all([
+        db.doc(`users/${req.uid}`).get(),
+        db.doc(`gyms/${gymId}`).get(),
+      ]);
+      if (!userSnap.exists || userSnap.data().gymId !== gymId) {
+        return res.status(403).json({ error: 'You are not a member of this gym' });
+      }
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found' });
+
+      const gymData = gymSnap.data();
+      const settings = gymData.settings || {};
+
+      if (settings.useGps === true) {
+        if (typeof settings.latitude !== 'number' || typeof settings.longitude !== 'number') {
+          return res.status(400).json({ error: 'Gym GPS coordinates are not configured.' });
+        }
+        if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+          return res.status(400).json({ error: 'Valid GPS location is required to check in.' });
+        }
+        const radius = Number(settings.gpsRadiusMeters) > 0 ? Number(settings.gpsRadiusMeters) : 150;
+        const dist = haversineMeters(lat, lng, settings.latitude, settings.longitude);
+        if (dist > radius) {
+          return res.status(400).json({ error: `You are too far from the gym (${Math.round(dist)}m away). Must be within ${radius}m.` });
+        }
+      }
+
+      if (settings.useQr === true) {
+        if (typeof qrToken !== 'string' || qrToken.length === 0) {
+          return res.status(400).json({ error: 'QR Code verification is required for this gym.' });
+        }
+        const isStaticMatch = settings.useStaticQr === true && qrToken === `static_${gymId}`;
+        if (!isStaticMatch) {
+          const activeQr = gymData.activeQrToken;
+          if (!activeQr || !activeQr.token || activeQr.token !== qrToken) {
+            return res.status(400).json({ error: 'Invalid QR Code. Scan the current code at reception.' });
+          }
+          const expRaw = activeQr.expiresAt;
+          const expMs = expRaw?.toDate ? expRaw.toDate().getTime() : new Date(expRaw).getTime();
+          if (!Number.isFinite(expMs) || now() > expMs) {
+            return res.status(400).json({ error: 'QR Code has expired. Scan the new code at reception.' });
+          }
+        }
+      }
+
+      const tsMs = now();
+      const tsDate = new Date(tsMs);
+      const today = tsDate.toISOString().slice(0, 10);
+      const logRef = db.doc(`attendance/${gymId}/logs/${req.uid}_${today}`);
+      const actRef = db.doc(`activityLogs/${gymId}/events/checkin_${req.uid}_${today}`);
+      const userRef = db.doc(`users/${req.uid}`);
+
+      const result = await db.runTransaction(async (txn) => {
+        const [logSnap, actSnap] = await Promise.all([txn.get(logRef), txn.get(actRef)]);
+        if (logSnap.exists) return { alreadyCheckedIn: true, date: today };
+        txn.set(logRef, { uid: req.uid, gymId, date: today, checkedInAt: tsDate, verified: true });
+        if (!actSnap.exists) {
+          txn.set(actRef, { uid: req.uid, gymId, type: 'checkin', points: 3, timestamp: tsDate, dateKey: today });
+        }
+        txn.set(userRef, {
+          lastActiveAt: tsDate,
+          inactivity: { lastNotifiedAt: null, notifCountThisMonth: 0, resetAt: tsDate },
+        }, { merge: true });
+        return { success: true, date: today };
+      });
+      res.json(result);
+    } catch (err) { handleErr(res, err, 'Check-in failed'); }
+  });
+
+  // ── Nutrition & Exercise Search Proxies (keeps API keys off client bundle) ─
+  const USDA_NUTRIENT_MAP = {
+    1008: 'calories', 1003: 'protein', 1005: 'carbs', 1004: 'fat',
+    1079: 'fiber', 1093: 'sodium', 1092: 'potassium', 1087: 'calcium',
+    1089: 'iron', 1106: 'vitaminA', 1178: 'vitaminB12', 1162: 'vitaminC',
+    1114: 'vitaminD', 1109: 'vitaminE', 1090: 'magnesium', 1095: 'zinc',
+  };
+
+  app.get('/api/nutrition/search', requireAuth, limit('nutrition', 20, 60000), async (req, res) => {
+    const q = typeof req.query?.q === 'string' ? req.query.q.trim() : '';
+    if (q.length < 1 || q.length > 120) return res.status(400).json({ error: 'Query must be 1 to 120 characters' });
+    const cacheKey = `nut:${q.toLowerCase()}`;
+    const cached = proxyCache.get(cacheKey, now());
+    if (cached) return res.json(cached);
+
+    const usdaKey = env.USDA_KEY || env.VITE_USDA_KEY;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      if (usdaKey) {
+        const url = `https://api.nal.usda.gov/fdc/v1/foods/search?query=${encodeURIComponent(q)}&api_key=${encodeURIComponent(usdaKey)}&dataType=Foundation,SR%20Legacy,Branded&pageSize=1`;
+        const r = await fetchFn(url, { signal: ctl.signal });
+        if (r.ok) {
+          const data = await r.json();
+          const f = data.foods?.[0];
+          if (f) {
+            const nutrients = {};
+            (f.foodNutrients || []).forEach(n => {
+              const key = USDA_NUTRIENT_MAP[n.nutrientId];
+              if (key) nutrients[key] = Number(n.value) || 0;
+            });
+            const payload = { source: 'USDA', food: { description: f.description, nutrients } };
+            proxyCache.set(cacheKey, payload, now());
+            return res.json(payload);
+          }
+        }
+      }
+      const offUrl = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(q)}&search_simple=1&action=process&json=1&page_size=1`;
+      const offR = await fetchFn(offUrl, { signal: ctl.signal });
+      if (offR.ok) {
+        const offData = await offR.json();
+        const product = offData.products?.[0] || null;
+        const payload = { source: 'OFF', product };
+        proxyCache.set(cacheKey, payload, now());
+        return res.json(payload);
+      }
+      res.json({ source: 'NONE', food: null, product: null });
+    } catch (err) {
+      res.status(err.name === 'AbortError' ? 504 : 502).json({ error: 'Nutrition lookup unavailable' });
+    } finally { clearTimeout(timer); }
+  });
+
+  app.get('/api/exercises/search', requireAuth, limit('exercises', 20, 60000), async (req, res) => {
+    const q = typeof req.query?.q === 'string' ? req.query.q.trim() : '';
+    if (q.length < 1 || q.length > 100) return res.status(400).json({ error: 'Query must be 1 to 100 characters' });
+    const cacheKey = `ex:${q.toLowerCase()}`;
+    const cached = proxyCache.get(cacheKey, now());
+    if (cached) return res.json(cached);
+
+    const wgerKey = env.WGER_KEY || env.VITE_WGER_KEY;
+    if (!wgerKey) return res.json({ suggestions: [] });
+
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetchFn(
+        `https://wger.de/api/v2/exercise/search/?term=${encodeURIComponent(q)}&language=2&format=json`,
+        { signal: ctl.signal, headers: { Authorization: `Token ${wgerKey}` } }
+      );
+      if (!r.ok) return res.json({ suggestions: [] });
+      const data = await r.json();
+      const payload = { suggestions: Array.isArray(data.suggestions) ? data.suggestions.slice(0, 5) : [] };
+      proxyCache.set(cacheKey, payload, now());
+      res.json(payload);
+    } catch (err) {
+      res.status(err.name === 'AbortError' ? 504 : 502).json({ error: 'Exercise lookup unavailable' });
+    } finally { clearTimeout(timer); }
+  });
+
+  // ── Account Deletion (App Store / Privacy Compliance) ─────────────────────
+  app.delete('/api/account', requireAuth, limit('account-del', 3, 60000), async (req, res) => {
+    try {
+      if (!db || !deleteAuthUser) return res.status(503).json({ error: 'Account deletion not configured' });
+      if (req.body?.confirm !== 'DELETE') {
+        return res.status(400).json({ error: 'Please confirm account deletion by sending { confirm: "DELETE" }.' });
+      }
+      const uid = req.uid;
+      const userRef = db.doc(`users/${uid}`);
+      const userSnap = await userRef.get();
+      const userData = userSnap.exists ? userSnap.data() : {};
+      const { gymId, role } = userData;
+
+      if (role === 'owner' && gymId) {
+        const memSnap = await db.collection('members').where('gymId', '==', gymId).limit(50).get();
+        const others = memSnap.docs.filter(d => {
+          const m = d.data();
+          return m.uid !== uid && m.status !== 'deleted';
+        });
+        if (others.length > 0) {
+          return res.status(409).json({
+            error: 'Please remove or transfer active gym members before deleting an owner account.',
+          });
+        }
+      }
+
+      if (gymId) {
+        const memberRef = db.doc(`members/${gymId}_${uid}`);
+        const memberSnap = await memberRef.get();
+        if (memberSnap.exists) {
+          await memberRef.update({
+            status: 'deleted',
+            name: 'Deleted User',
+            email: '',
+            phone: '',
+            deletedAt: now(),
+          });
+        }
+        await db.doc(`gyms/${gymId}/trainers/${uid}`).delete().catch(() => {});
+        await db.doc(`gyms/${gymId}/member_codes/${uid.slice(0, 6).toUpperCase()}`).delete().catch(() => {});
+      }
+
+      if (userSnap.exists) await userRef.delete();
+      await deleteAuthUser(uid);
+      res.json({ success: true });
+    } catch (err) { handleErr(res, err, 'Account deletion failed'); }
+  });
+
   return app;
 }
 
@@ -274,13 +533,14 @@ module.exports = { createApp, PLANS, AI_MODELS };
 if (require.main === module) {
   const admin = require('firebase-admin');
   const Razorpay = require('razorpay');
-  let db = null, verifyIdToken = null;
+  let db = null, verifyIdToken = null, deleteAuthUser = null;
   if (process.env.FIREBASE_SERVICE_ACCOUNT_BASE64) {
     try {
       const sa = JSON.parse(Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64, 'base64').toString());
       admin.initializeApp({ credential: admin.credential.cert(sa) });
       db = admin.firestore();
       verifyIdToken = (t) => admin.auth().verifyIdToken(t);
+      deleteAuthUser = (uid) => admin.auth().deleteUser(uid);
       console.log('Firebase Admin initialized');
     } catch { console.error('Failed to parse FIREBASE_SERVICE_ACCOUNT_BASE64'); }
   } else {
@@ -292,5 +552,5 @@ if (require.main === module) {
   if (!razorpay) console.warn('Razorpay keys missing: payment routes will return 503.');
 
   const PORT = process.env.PORT || 4000;
-  createApp({ db, verifyIdToken, razorpay }).listen(PORT, () => console.log(`MSG API listening on :${PORT}`));
+  createApp({ db, verifyIdToken, deleteAuthUser, razorpay }).listen(PORT, () => console.log(`MSG API listening on :${PORT}`));
 }

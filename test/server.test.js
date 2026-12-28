@@ -59,6 +59,9 @@ function makeFakeDb(initialDocs = {}) {
       if (!store.has(path)) throw new Error(`Doc not found: ${path}`);
       store.set(path, applyMerge(store.get(path), patch));
     },
+    async delete() {
+      store.delete(path);
+    },
   });
 
   const db = {
@@ -451,5 +454,160 @@ test('missing server secrets fail closed with 503', async () => {
       body: '{}',
     });
     assert.equal(rWh.status, 503);
+  });
+});
+
+// ─── Phase 2 Endpoints: lookup, check-in, proxies, account deletion ─────────
+test('POST /api/gyms/lookup returns minimal {id, name} and populates gymCodes', async () => {
+  await db.doc(`gyms/${GYM_ID}`).update({ gymCode: 'FIT123', activeQrToken: { token: 'SECRET_QR' } });
+  await withServer(defaultDeps(), async (base) => {
+    const authHeaders = { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' };
+    const rBad = await fetch(`${base}/api/gyms/lookup`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ code: 'BAD' }) });
+    assert.equal(rBad.status, 400);
+
+    const rMiss = await fetch(`${base}/api/gyms/lookup`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ code: 'NOPE99' }) });
+    assert.equal(rMiss.status, 404);
+
+    const rOk = await fetch(`${base}/api/gyms/lookup`, { method: 'POST', headers: authHeaders, body: JSON.stringify({ code: 'fit123' }) });
+    assert.equal(rOk.status, 200);
+    const body = await rOk.json();
+    assert.deepEqual(body, { id: GYM_ID, name: 'Alpha Gym' });
+    assert.equal(body.activeQrToken, undefined);
+    const idx = (await db.doc('gymCodes/FIT123').get()).data();
+    assert.equal(idx.gymId, GYM_ID);
+  });
+});
+
+test('POST /api/checkin enforces membership, GPS radius, QR token & expiry, and deduplicates', async () => {
+  const memberUid = 'member_carol';
+  await db.doc(`users/${memberUid}`).set({ uid: memberUid, role: 'member', gymId: GYM_ID });
+  await db.doc(`gyms/${GYM_ID}`).update({
+    settings: { useQr: true, useGps: true, latitude: 28.6139, longitude: 77.2090, gpsRadiusMeters: 150 },
+    activeQrToken: { token: '654321', expiresAt: nowMs + 60000 },
+  });
+
+  await withServer(defaultDeps({
+    verifyIdToken: async (tok) => {
+      if (tok === 'carol-token') return { uid: memberUid };
+      if (tok === 'other-token') return { uid: OTHER_UID };
+      throw new Error('bad');
+    },
+  }), async (base) => {
+    // Non-member rejected
+    const rNon = await fetch(`${base}/api/checkin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' },
+      body: JSON.stringify({ gymId: GYM_ID, qrToken: '654321', lat: 28.6139, lng: 77.2090 }),
+    });
+    assert.equal(rNon.status, 403);
+
+    // Too far rejected
+    const rFar = await fetch(`${base}/api/checkin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer carol-token' },
+      body: JSON.stringify({ gymId: GYM_ID, qrToken: '654321', lat: 28.70, lng: 77.2090 }),
+    });
+    assert.equal(rFar.status, 400);
+
+    // Wrong QR rejected
+    const rBadQr = await fetch(`${base}/api/checkin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer carol-token' },
+      body: JSON.stringify({ gymId: GYM_ID, qrToken: '000000', lat: 28.6139, lng: 77.2090 }),
+    });
+    assert.equal(rBadQr.status, 400);
+
+    // Valid check-in succeeds and writes both attendance + activityLog
+    const rOk = await fetch(`${base}/api/checkin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer carol-token' },
+      body: JSON.stringify({ gymId: GYM_ID, qrToken: '654321', lat: 28.61395, lng: 77.20905 }),
+    });
+    assert.equal(rOk.status, 200);
+    const d1 = await rOk.json();
+    assert.equal(d1.success, true);
+
+    // Duplicate same day returns alreadyCheckedIn
+    const rDup = await fetch(`${base}/api/checkin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer carol-token' },
+      body: JSON.stringify({ gymId: GYM_ID, qrToken: '654321', lat: 28.61395, lng: 77.20905 }),
+    });
+    assert.equal(rDup.status, 200);
+    assert.equal((await rDup.json()).alreadyCheckedIn, true);
+  });
+});
+
+test('GET /api/nutrition/search and /api/exercises/search require auth and cache results', async () => {
+  let calls = 0;
+  const fetchFn = async (url) => {
+    calls += 1;
+    if (url.includes('nal.usda.gov')) {
+      return { ok: true, json: async () => ({ foods: [{ description: 'Chicken Breast', foodNutrients: [{ nutrientId: 1008, value: 165 }] }] }) };
+    }
+    return { ok: true, json: async () => ({ suggestions: [{ value: 'Bench Press', data: { category: { name: 'Chest' } } }] }) };
+  };
+
+  await withServer(defaultDeps({
+    fetchFn,
+    env: { ...defaultDeps().env, USDA_KEY: 'u_test', WGER_KEY: 'w_test' },
+  }), async (base) => {
+    assert.equal((await fetch(`${base}/api/nutrition/search?q=chicken`)).status, 401);
+    const authHeaders = { Authorization: 'Bearer owner-token' };
+    const r1 = await fetch(`${base}/api/nutrition/search?q=chicken`, { headers: authHeaders });
+    const r2 = await fetch(`${base}/api/nutrition/search?q=chicken`, { headers: authHeaders });
+    assert.equal(r1.status, 200);
+    assert.equal((await r1.json()).source, 'USDA');
+    assert.equal((await r2.json()).food.description, 'Chicken Breast');
+    assert.equal(calls, 1); // cached second hit
+
+    const ex = await fetch(`${base}/api/exercises/search?q=bench`, { headers: authHeaders });
+    assert.equal(ex.status, 200);
+    assert.equal((await ex.json()).suggestions[0].value, 'Bench Press');
+    assert.equal(calls, 2);
+  });
+});
+
+test('DELETE /api/account requires confirmation, blocks owner with members, and deletes member account', async () => {
+  let deletedUid = null;
+  await db.doc(`members/${GYM_ID}_member_carol`).set({ uid: 'member_carol', gymId: GYM_ID, name: 'Carol', email: 'c@example.com', status: 'active' });
+  await db.doc('users/member_carol').set({ uid: 'member_carol', role: 'member', gymId: GYM_ID });
+
+  await withServer(defaultDeps({
+    deleteAuthUser: async (uid) => { deletedUid = uid; },
+    verifyIdToken: async (tok) => {
+      if (tok === 'owner-token') return { uid: OWNER_UID };
+      if (tok === 'carol-token') return { uid: 'member_carol' };
+      throw new Error('bad');
+    },
+  }), async (base) => {
+    // Missing confirmation rejected
+    const rNoConfirm = await fetch(`${base}/api/account`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer carol-token' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rNoConfirm.status, 400);
+
+    // Owner blocked while active member exists
+    const rOwnerBlock = await fetch(`${base}/api/account`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ confirm: 'DELETE' }),
+    });
+    assert.equal(rOwnerBlock.status, 409);
+
+    // Member account anonymized & auth deleted
+    const rMem = await fetch(`${base}/api/account`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer carol-token' },
+      body: JSON.stringify({ confirm: 'DELETE' }),
+    });
+    assert.equal(rMem.status, 200);
+    assert.equal(deletedUid, 'member_carol');
+    assert.equal((await db.doc('users/member_carol').get()).exists, false);
+    const mAfter = (await db.doc(`members/${GYM_ID}_member_carol`).get()).data();
+    assert.equal(mAfter.status, 'deleted');
+    assert.equal(mAfter.email, '');
   });
 });

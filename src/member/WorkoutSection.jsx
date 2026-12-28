@@ -211,9 +211,8 @@ function WarmupBlock() {
 // ─── Week Plan Structures ─────────────────────────────────────────────────────
 const WEEK_STRUCTURES = WEEK_SPLIT_DEFINITIONS;
 
-// ─── Manual Plan Builder (wger API + local EX fallback) ──────────────────────
+// ─── Manual Plan Builder (backend WGER proxy + local EX fallback) ────────────
 function ManualPlanBuilder({ setWeekPlan, onBack }) {
-  const WGER_KEY = import.meta.env.VITE_WGER_KEY || 'dbff5b28a793e01152b0fa45572698e710cb731a';
   const [step, setStep] = useState(0); // 0=pick days, 1=enter exercises
   const [days, setDays] = useState(null);
   const [planDays, setPlanDays] = useState([]); // [{dayName, exercises:[]}]
@@ -232,12 +231,14 @@ function ManualPlanBuilder({ setWeekPlan, onBack }) {
   const searchExercise = async (name) => {
     if (!name.trim()) return;
     setSearching(true); setSearchResult(null);
-    // 1. Try wger API
-    if (WGER_KEY) {
-      try {
+    // 1. Try authenticated backend WGER proxy (keeps WGER key off client bundle)
+    try {
+      const { getAuthToken } = await import('../shared/firebase.js');
+      const token = await getAuthToken();
+      if (token) {
         const r = await fetch(
-          `https://wger.de/api/v2/exercise/search/?term=${encodeURIComponent(name)}&language=2&format=json`,
-          { headers: { Authorization: `Token ${WGER_KEY}` } }
+          `${API_URL}/api/exercises/search?q=${encodeURIComponent(name.trim())}`,
+          { headers: { Authorization: `Bearer ${token}` } }
         );
         if (r.ok) {
           const data = await r.json();
@@ -258,8 +259,8 @@ function ManualPlanBuilder({ setWeekPlan, onBack }) {
             setSearching(false); return;
           }
         }
-      } catch (_) {}
-    }
+      }
+    } catch (_) {}
     // 2. Local EX DB fallback
     const q = name.toLowerCase();
     const found = EX.find(e => e.name.toLowerCase().includes(q) || q.includes(e.name.toLowerCase().split(' ')[0]));

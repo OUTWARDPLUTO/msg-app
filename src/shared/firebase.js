@@ -116,12 +116,60 @@ export async function checkSubscription(uid) {
   } catch { return { active: false }; }
 }
 
+// ─── API URL helper ──────────────────────────────────────────────────────────
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+
 // ─── Gym Document Helpers ─────────────────────────────────────────────────────
 export async function getGymByCode(gymCode) {
+  const code = String(gymCode || '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{6}$/.test(code)) return null;
   const db = await getFBFirestore();
-  const snap = await db.collection('gyms').where('gymCode', '==', gymCode.toUpperCase()).limit(1).get();
-  if (snap.empty) return null;
-  return { id: snap.docs[0].id, ...snap.docs[0].data() };
+  // 1. Fast single-doc lookup in gymCodes/{code} (allowed for any authenticated user)
+  try {
+    const idxSnap = await db.doc(`gymCodes/${code}`).get();
+    if (idxSnap.exists) {
+      const d = idxSnap.data();
+      return { id: d.gymId, name: d.name || '', gymCode: code };
+    }
+  } catch (err) {
+    console.warn('[MSG] gymCodes lookup fallback:', err.message);
+  }
+  // 2. Fallback to authenticated backend lookup (lazily backfills gymCodes/{code})
+  const token = await getAuthToken();
+  if (!token) return null;
+  const res = await fetch(`${API_URL}/api/gyms/lookup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+    body: JSON.stringify({ code }),
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || 'Could not look up gym code.');
+  }
+  const data = await res.json();
+  return { id: data.id, name: data.name || '', gymCode: code };
+}
+
+export async function ensureGymCodeIndex(gymId, gymCode, gymName = '') {
+  if (!gymId || !gymCode || !/^[A-Z0-9]{6}$/.test(gymCode)) return;
+  try {
+    const db = await getFBFirestore();
+    await db.doc(`gymCodes/${gymCode}`).set({ gymId, name: gymName || '' }, { merge: true });
+  } catch {}
+}
+
+export async function deleteAccount() {
+  const token = await getAuthToken();
+  if (!token) throw new Error('Please sign in again before deleting your account.');
+  const res = await fetch(`${API_URL}/api/account`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+    body: JSON.stringify({ confirm: 'DELETE' }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Account deletion failed.');
+  return data;
 }
 
 export async function createGym(ownerUid, gymName) {
@@ -256,33 +304,33 @@ export function getDistance(lat1, lon1, lat2, lon2) {
 }
 
 // ─── Attendance ───────────────────────────────────────────────────────────────
-export async function checkIn(uid, gymId, qrToken = null) {
+export async function checkIn(uid, gymId, qrToken = null, gpsCoords = null) {
   if (!uid || !gymId) return { error: 'Missing uid or gymId' };
   try {
     const db = await getFBFirestore();
-    
-    // Load gym settings first to check validation rules
+
+    // Load gym settings to determine whether server-side QR/GPS verification is required
     const gymSnap = await db.doc(`gyms/${gymId}`).get();
     if (!gymSnap.exists) return { error: 'Gym not found' };
     const gymData = gymSnap.data();
     const settings = gymData.settings || {};
-    
-    // Validate QR code if enabled
-    if (settings.useQr) {
-      if (!qrToken) {
-        return { error: 'QR Code verification is required for this gym.' };
-      }
-      const isStaticMatch = settings.useStaticQr && qrToken === `static_${gymId}`;
-      if (!isStaticMatch) {
-        const activeQr = gymData.activeQrToken;
-        if (!activeQr || !activeQr.token || activeQr.token !== qrToken) {
-          return { error: 'Invalid QR Code. Please scan the current code displayed at reception.' };
-        }
-        const expiresAt = activeQr.expiresAt?.toDate ? activeQr.expiresAt.toDate().getTime() : new Date(activeQr.expiresAt).getTime();
-        if (Date.now() > expiresAt) {
-          return { error: 'QR Code has expired. Please scan the new code displayed at reception.' };
-        }
-      }
+
+    if (settings.useQr || settings.useGps) {
+      const token = await getAuthToken();
+      if (!token) return { error: 'Please sign in again to check in.' };
+      const res = await fetch(`${API_URL}/api/checkin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({
+          gymId,
+          qrToken,
+          lat: gpsCoords?.lat ?? null,
+          lng: gpsCoords?.lng ?? null,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { error: data.error || 'Verification failed. Please try again.' };
+      return data;
     }
 
     const today = new Date().toISOString().split('T')[0];

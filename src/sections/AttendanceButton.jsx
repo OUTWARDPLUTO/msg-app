@@ -23,6 +23,7 @@ export default function AttendanceButton({ uid, gymId, onCheckIn }) {
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
   const animationFrameRef = useRef(null);
+  const gpsCoordsRef = useRef(null);
 
   const DEMO = gymId === 'demo-gym';
 
@@ -159,7 +160,7 @@ export default function AttendanceButton({ uid, gymId, onCheckIn }) {
   const submitCheckIn = async (token = null) => {
     setLoading(true);
     try {
-      const result = await checkIn(uid, gymId, token);
+      const result = await checkIn(uid, gymId, token, gpsCoordsRef.current);
       if (result.success || result.alreadyCheckedIn) {
         setChecked(true);
         setAnimating(true);
@@ -210,9 +211,10 @@ export default function AttendanceButton({ uid, gymId, onCheckIn }) {
         
         navigator.geolocation.getCurrentPosition(
           async (pos) => {
+            gpsCoordsRef.current = { lat: pos.coords.latitude, lng: pos.coords.longitude };
             const dist = getDistance(pos.coords.latitude, pos.coords.longitude, gymLat, gymLng);
-            if (dist > 100) {
-              alert(`Verification failed: You are too far from the gym (${Math.round(dist)}m away). You must be within 100 meters.`);
+            if (dist > 150) {
+              alert(`Verification failed: You are too far from the gym (${Math.round(dist)}m away). You must be within 150 meters.`);
               setLoading(false);
             } else {
               if (settings.useQr) {

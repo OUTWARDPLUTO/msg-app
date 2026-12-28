@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { AreaChart, Area, XAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import { C, fn, fb } from '../shared/theme.js';
 import { Card, Lbl, ScoreRing, Spinner, UserAvatar } from '../shared/primitives.jsx';
-import { getFBFirestore } from '../shared/firebase.js';
+import { getFBFirestore, ensureGymCodeIndex } from '../shared/firebase.js';
 import { ErrorBoundary } from '../App.jsx';
 import MemberListTab from './MemberListTab.jsx';
 import AlertsTab from './AlertsTab.jsx';
@@ -272,8 +272,10 @@ export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMod
     getFBFirestore().then(db => {
       db.doc(`gyms/${gymId}`).get().then(snap => {
         if (snap.exists) {
-          setGymCode(snap.data().gymCode || '');
-          const plan = snap.data().plan || 'free';
+          const gData = snap.data();
+          setGymCode(gData.gymCode || '');
+          if (gData.gymCode) ensureGymCodeIndex(gymId, gData.gymCode, gData.name || gymName);
+          const plan = gData.plan || 'free';
           const isPrem = plan === 'premium' || plan === 'yearly' || plan === 'monthly' || plan === 'trial';
           setIsPremium(isPrem);
           // Show premium popup on first open if not premium (once per session)
@@ -335,9 +337,9 @@ export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMod
   }, []);
 
   const navigateToRevenue = useCallback(() => {
-    setMembersSubTab('stats');
-    setMoreScreen(null);
-    setTab('members');
+    setMoreScreen('revenue');
+    setTab('more');
+    window.history.pushState({ ownerTab: 'more', moreScreen: 'revenue' }, '');
   }, []);
 
   const handleMoreNavigate = (screen) => {
@@ -607,6 +609,7 @@ function DashboardTab({
   const [chartPeriod, setChartPeriod] = useState('week');
   const [showPeriodPicker, setShowPeriodPicker] = useState(false);
   const [todayCheckIns, setTodayCheckIns] = useState(0);
+  const [todayRevenue, setTodayRevenue] = useState(0);
   const isDark = !C.isLight;
 
   // ── Real-time listeners — all three update instantly on any data change ─────
@@ -707,6 +710,18 @@ function DashboardTab({
             }, () => setRecentActivity([]))
         );
       } catch { setRecentActivity([]); }
+
+      // 4. Today's revenue from payments ledger
+      try {
+        unsubs.push(
+          db.collection(`gyms/${gymId}/payments`)
+            .where('date', '==', todayKey)
+            .onSnapshot(snap => {
+              const sum = snap.docs.reduce((acc, d) => acc + (Number(d.data().amount) || 0), 0);
+              setTodayRevenue(sum);
+            }, () => setTodayRevenue(0))
+        );
+      } catch { setTodayRevenue(0); }
 
     }).catch(() => setLoading(false));
 
@@ -818,7 +833,7 @@ function DashboardTab({
             </div>
             <span style={{ fontSize: 10, color: C.blue, fontFamily: fb, fontWeight: 700, letterSpacing: '0.04em' }}>STATS →</span>
           </div>
-          <div style={{ fontSize: 34, fontFamily: fb, fontWeight: 800, color: C.text, lineHeight: 1, marginBottom: 4 }}>₹0</div>
+          <div style={{ fontSize: 34, fontFamily: fb, fontWeight: 800, color: C.text, lineHeight: 1, marginBottom: 4 }}>₹{todayRevenue.toLocaleString('en-IN')}</div>
           <div style={{ fontSize: 11, fontFamily: fb, fontWeight: 600, color: C.sub }}>today's revenue</div>
         </button>
 
