@@ -226,7 +226,12 @@ function ProductModal({ gymId, initial, onSave, onClose }) {
 // ─── Store Tab ────────────────────────────────────────────────────────────────
 export default function StoreTab({ gymId, setBackHandler }) {
   const [products, setProducts] = useState([]);
+  const [orders, setOrders] = useState([]);
+  const [view, setView] = useState('products'); // 'products' | 'orders'
   const [loading, setLoading] = useState(true);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [orderBusyId, setOrderBusyId] = useState(null);
+  const [orderError, setOrderError] = useState('');
   const [modal, setModal] = useState(null); // null | 'new' | product object (edit)
   const [filterCat, setFilterCat] = useState('All');
   const [deleteConfirm, setDeleteConfirm] = useState(null);
@@ -248,7 +253,7 @@ export default function StoreTab({ gymId, setBackHandler }) {
     return () => { if (setBackHandler) setBackHandler(null); };
   }, [modal, deleteConfirm, setBackHandler]);
 
-  useEffect(() => { if (gymId) load(); }, [gymId]);
+  useEffect(() => { if (gymId) { load(); loadOrders(); } }, [gymId]);
 
   async function load() {
     setLoading(true);
@@ -259,6 +264,76 @@ export default function StoreTab({ gymId, setBackHandler }) {
     } catch (e) { console.warn('Store load:', e.message); }
     setLoading(false);
   }
+
+  async function loadOrders() {
+    setOrdersLoading(true);
+    setOrderError('');
+    try {
+      const db = await getFBFirestore();
+      const snap = await db.collection(`gyms/${gymId}/store_orders`).orderBy('createdAt', 'desc').limit(100).get();
+      setOrders(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    } catch (e) {
+      console.warn('Store orders load:', e.message);
+      setOrderError(e?.message || 'Failed to load orders.');
+    }
+    setOrdersLoading(false);
+  }
+
+  async function handleFulfillOrder(order) {
+    if (!order?.id || orderBusyId) return;
+    setOrderBusyId(order.id);
+    setOrderError('');
+    try {
+      const db = await getFBFirestore();
+      const ts = serverTimestamp();
+      const amount = Number(order.totalAmount ?? (Number(order.price) * Number(order.quantity || 1))) || 0;
+      const today = new Date().toISOString().slice(0, 10);
+      await db.doc(`gyms/${gymId}/store_orders/${order.id}`).update({
+        status: 'fulfilled',
+        paidAt: ts,
+        fulfilledAt: ts,
+        updatedAt: ts,
+      });
+      if (amount > 0) {
+        await db.collection(`gyms/${gymId}/payments`).add({
+          gymId,
+          amount,
+          date: today,
+          method: order.paymentMethod || 'cash',
+          memberUid: order.memberUid || '',
+          memberName: order.memberName || 'Member',
+          source: 'store_order',
+          orderId: order.id,
+          createdAt: ts,
+        });
+      }
+      setOrders(prev => prev.map(o => o.id === order.id ? { ...o, status: 'fulfilled' } : o));
+    } catch (e) {
+      console.warn('Fulfill order failed:', e);
+      setOrderError(e?.message || 'Could not mark order as paid.');
+    }
+    setOrderBusyId(null);
+  }
+
+  async function handleCancelOrder(order) {
+    if (!order?.id || orderBusyId) return;
+    setOrderBusyId(order.id);
+    setOrderError('');
+    try {
+      const db = await getFBFirestore();
+      await db.doc(`gyms/${gymId}/store_orders/${order.id}`).update({
+        status: 'cancelled',
+        updatedAt: serverTimestamp(),
+      });
+      setOrders(prev => prev.map(o => o.id === order.id ? { ...o, status: 'cancelled' } : o));
+    } catch (e) {
+      console.warn('Cancel order failed:', e);
+      setOrderError(e?.message || 'Could not cancel order.');
+    }
+    setOrderBusyId(null);
+  }
+
+  const pendingOrdersCount = orders.filter(o => o.status === 'pending').length;
 
   async function handleDelete(id) {
     try {
@@ -284,22 +359,143 @@ export default function StoreTab({ gymId, setBackHandler }) {
   return (
     <div style={{ paddingBottom: 100, background: C.bg, minHeight: '100vh' }}>
       {/* Header */}
-      <div style={{ padding: 'calc(env(safe-area-inset-top, 0px) + 20px) 20px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div style={{ padding: 'calc(env(safe-area-inset-top, 0px) + 20px) 20px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
           <div style={{ fontFamily: fb, fontSize: 28, fontWeight: 800, color: C.text, letterSpacing: '-0.02em' }}>Store</div>
-          <div style={{ fontSize: 13, color: C.sub, fontFamily: fn, marginTop: 4 }}>{products.length} product{products.length !== 1 ? 's' : ''}</div>
+          <div style={{ fontSize: 13, color: C.sub, fontFamily: fn, marginTop: 4 }}>
+            {view === 'products' ? `${products.length} product${products.length !== 1 ? 's' : ''}` : `${orders.length} order${orders.length !== 1 ? 's' : ''}${pendingOrdersCount ? ` · ${pendingOrdersCount} pending` : ''}`}
+          </div>
         </div>
-        <button onClick={() => setModal('new')} style={{
-          background: C.accent, border: 'none', borderRadius: 14,
-          padding: '12px 20px', color: '#111', fontFamily: fb, fontWeight: 700,
-          fontSize: 14, cursor: 'pointer', boxShadow: C.accentShadow,
-          display: 'flex', alignItems: 'center', gap: 8, transition: 'all 0.2s ease'
-        }}>
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-          Add Product
-        </button>
+        {view === 'products' && (
+          <button onClick={() => setModal('new')} style={{
+            background: C.accent, border: 'none', borderRadius: 14,
+            padding: '12px 20px', color: '#111', fontFamily: fb, fontWeight: 700,
+            fontSize: 14, cursor: 'pointer', boxShadow: C.accentShadow,
+            display: 'flex', alignItems: 'center', gap: 8, transition: 'all 0.2s ease'
+          }}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            Add Product
+          </button>
+        )}
       </div>
 
+      {/* Products | Orders toggle */}
+      <div style={{ padding: '0 20px 16px' }}>
+        <div style={{ display: 'flex', background: C.s1, border: `1px solid ${C.border}`, borderRadius: 14, padding: 4, gap: 4 }}>
+          {[
+            { key: 'products', label: 'Products' },
+            { key: 'orders', label: 'Orders', badge: pendingOrdersCount },
+          ].map(item => (
+            <button
+              key={item.key}
+              onClick={() => { setView(item.key); if (item.key === 'orders') loadOrders(); }}
+              style={{
+                flex: 1, padding: '10px 12px', borderRadius: 10, border: 'none',
+                background: view === item.key ? C.accent : 'transparent',
+                color: view === item.key ? '#111' : C.sub,
+                fontFamily: fb, fontWeight: 700, fontSize: 13, cursor: 'pointer',
+                display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
+                transition: 'all 0.2s ease',
+              }}
+            >
+              <span>{item.label}</span>
+              {item.badge > 0 && (
+                <span style={{
+                  minWidth: 18, height: 18, borderRadius: 9, padding: '0 5px',
+                  background: view === item.key ? '#111' : C.accent,
+                  color: view === item.key ? C.accent : '#111',
+                  fontSize: 10, fontWeight: 800, display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                }}>{item.badge}</span>
+              )}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {view === 'orders' ? (
+        <div style={{ padding: '0 20px 120px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {orderError && (
+            <div style={{ padding: '12px 14px', background: C.red + '18', border: `1px solid ${C.red}44`, borderRadius: 12, fontSize: 13, color: C.red, fontFamily: fn }}>
+              {orderError}
+            </div>
+          )}
+          {ordersLoading ? (
+            [1, 2, 3].map(i => (
+              <div key={i} style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 18, padding: 16 }}>
+                <Skeleton width="60%" height={18} stagger={i} />
+                <div style={{ marginTop: 8 }}><Skeleton width="40%" height={14} stagger={i} /></div>
+              </div>
+            ))
+          ) : orders.length === 0 ? (
+            <div style={{ background: C.s1, border: `1px dashed ${C.border}`, borderRadius: 24, padding: '48px 24px', textAlign: 'center' }}>
+              <div style={{ fontFamily: fb, fontSize: 18, color: C.text, marginBottom: 8 }}>No Orders Yet</div>
+              <div style={{ fontSize: 13, color: C.sub, fontFamily: fn, lineHeight: 1.5 }}>
+                Member reservations from the gym store will appear here for desk fulfillment.
+              </div>
+            </div>
+          ) : (
+            orders.map(order => {
+              const statusColor = order.status === 'fulfilled' ? C.green : order.status === 'cancelled' ? C.red : C.orange;
+              const created = order.createdAt?.toDate ? order.createdAt.toDate() : (order.createdAt ? new Date(order.createdAt) : null);
+              const total = Number(order.totalAmount ?? (Number(order.price) * Number(order.quantity || 1))) || 0;
+              const isBusy = orderBusyId === order.id;
+              return (
+                <div key={order.id} className="msg-anim-fadein" style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 18, padding: 16 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 8 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontFamily: fb, fontSize: 15, fontWeight: 700, color: C.text }}>
+                        {order.productName} × {order.quantity || 1}
+                      </div>
+                      <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginTop: 2 }}>
+                        {order.memberName || 'Member'} · #{order.id.slice(0, 8).toUpperCase()}
+                      </div>
+                    </div>
+                    <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                      <div style={{ fontFamily: fb, fontSize: 16, fontWeight: 800, color: C.accent }}>₹{total.toLocaleString()}</div>
+                      <div style={{
+                        marginTop: 4, display: 'inline-block', padding: '2px 7px', borderRadius: 5,
+                        fontSize: 9, fontFamily: fb, fontWeight: 700, textTransform: 'uppercase',
+                        background: statusColor + '18', color: statusColor, border: `1px solid ${statusColor}33`,
+                      }}>{order.status}</div>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 11, color: C.muted, fontFamily: fn, marginBottom: order.status === 'pending' ? 12 : 0 }}>
+                    Method: {(order.paymentMethod || 'qr').toUpperCase()}
+                    {created && !Number.isNaN(created.getTime()) ? ` · ${created.toLocaleDateString('en-IN')}` : ''}
+                  </div>
+                  {order.status === 'pending' && (
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        disabled={isBusy}
+                        onClick={() => handleFulfillOrder(order)}
+                        style={{
+                          flex: 1, padding: '10px 12px', background: C.green, border: 'none', borderRadius: 10,
+                          color: '#111', fontFamily: fb, fontWeight: 700, fontSize: 12,
+                          cursor: isBusy ? 'wait' : 'pointer', opacity: isBusy ? 0.6 : 1,
+                        }}
+                      >
+                        {isBusy ? 'Processing…' : 'Mark Paid & Fulfill'}
+                      </button>
+                      <button
+                        disabled={isBusy}
+                        onClick={() => handleCancelOrder(order)}
+                        style={{
+                          padding: '10px 14px', background: C.bg, border: `1px solid ${C.border}`, borderRadius: 10,
+                          color: C.red, fontFamily: fb, fontWeight: 700, fontSize: 12,
+                          cursor: isBusy ? 'wait' : 'pointer', opacity: isBusy ? 0.6 : 1,
+                        }}
+                      >
+                        Cancel Order
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      ) : (
+      <>
       {/* Category filter */}
       {cats.length > 1 && (
         <div style={{ padding: '0 20px', marginBottom: 24, overflowX: 'auto', display: 'flex', gap: 8, paddingBottom: 4, margin: '0 -4px' }} className="msg-scroll">
@@ -416,6 +612,8 @@ export default function StoreTab({ gymId, setBackHandler }) {
             </div>
           ))}
         </div>
+      )}
+      </>
       )}
 
       {/* Add / Edit Modal */}

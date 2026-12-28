@@ -18,6 +18,8 @@ import {
   serverTimestamp,
   findGymByOwnerUid,
   findMemberRecordsByUid,
+  loadMemberCloudState,
+  saveMemberCloudState,
 } from './shared/firebase.js';
 import { App as CapApp } from '@capacitor/app';
 import { SocialLogin } from '@capgo/capacitor-social-login';
@@ -165,6 +167,71 @@ export default function MSG() {
   const setMealLog      = upd => setMealLogRaw(prev => { const n = typeof upd === 'function' ? upd(prev) : upd; save('msg_meal_log', n); return n; });
   const setWeekPlan     = v   => { setWeekPlanRaw(v); save('msg_week_plan', v); };
   const setProgressLogs = upd => setProgressLogsRaw(prev => { const n = typeof upd === 'function' ? upd(prev) : upd; save('msg_progress', n); return n; });
+
+  // ── Member Cloud Sync (hydrate on ready, debounced merge save) ──────────────
+  const cloudHydratedRef = useRef(false);
+  const skipNextCloudSaveRef = useRef(false);
+  const cloudSyncTimerRef = useRef(null);
+
+  useEffect(() => {
+    const isMemberReady = Boolean(user?.uid && user.uid !== 'demo' && role === 'member' && authStatus === 'ready');
+    if (!isMemberReady) {
+      cloudHydratedRef.current = false;
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const cloud = await loadMemberCloudState(user.uid);
+      if (cancelled) return;
+      if (cloud) {
+        const cloudUpdatedMs = cloud.updatedAt?.toMillis
+          ? cloud.updatedAt.toMillis()
+          : (cloud.updatedAt?.toDate ? cloud.updatedAt.toDate().getTime() : Number(cloud.updatedAt) || 0);
+        const localSyncedMs = Number(load('msg_cloud_synced_at', 0)) || 0;
+        const cloudNewer = cloudUpdatedMs > localSyncedMs;
+        let appliedAny = false;
+
+        if (cloud.dietGoal && (!load('msg_diet_goal', null) || cloudNewer)) {
+          setDietGoalRaw(cloud.dietGoal); save('msg_diet_goal', cloud.dietGoal); appliedAny = true;
+        }
+        if (Array.isArray(cloud.mealLog) && cloud.mealLog.length > 0 && ((load('msg_meal_log', []) || []).length === 0 || cloudNewer)) {
+          setMealLogRaw(cloud.mealLog); save('msg_meal_log', cloud.mealLog); appliedAny = true;
+        }
+        if (cloud.weekPlan && (!load('msg_week_plan', null) || cloudNewer)) {
+          setWeekPlanRaw(cloud.weekPlan); save('msg_week_plan', cloud.weekPlan); appliedAny = true;
+        }
+        if (Array.isArray(cloud.progressLogs) && cloud.progressLogs.length > 0 && ((load('msg_progress', []) || []).length === 0 || cloudNewer)) {
+          setProgressLogsRaw(cloud.progressLogs); save('msg_progress', cloud.progressLogs); appliedAny = true;
+        }
+        if (cloudUpdatedMs > 0) save('msg_cloud_synced_at', cloudUpdatedMs);
+        if (appliedAny) skipNextCloudSaveRef.current = true;
+      }
+      cloudHydratedRef.current = true;
+    })();
+    return () => { cancelled = true; };
+  }, [user?.uid, role, authStatus]); // eslint-disable-line
+
+  useEffect(() => {
+    if (!cloudHydratedRef.current) return;
+    if (!user?.uid || user.uid === 'demo' || role !== 'member' || authStatus !== 'ready') return;
+    if (skipNextCloudSaveRef.current) {
+      skipNextCloudSaveRef.current = false;
+      return;
+    }
+    if (cloudSyncTimerRef.current) clearTimeout(cloudSyncTimerRef.current);
+    cloudSyncTimerRef.current = setTimeout(async () => {
+      const ok = await saveMemberCloudState(user.uid, {
+        dietGoal,
+        mealLog: Array.isArray(mealLog) ? mealLog.slice(0, 100) : [],
+        weekPlan,
+        progressLogs: Array.isArray(progressLogs) ? progressLogs.slice(-100) : [],
+      });
+      if (ok) save('msg_cloud_synced_at', Date.now());
+    }, 1200);
+    return () => {
+      if (cloudSyncTimerRef.current) clearTimeout(cloudSyncTimerRef.current);
+    };
+  }, [dietGoal, mealLog, weekPlan, progressLogs, user?.uid, role, authStatus]); // eslint-disable-line
 
   // ── Global CSS + fonts + animations ───────────────────────────────────────
   useEffect(() => {
@@ -658,8 +725,15 @@ export default function MSG() {
     localStorage.removeItem('msg_meal_log');
     localStorage.removeItem('msg_week_plan');
     localStorage.removeItem('msg_progress');
+    localStorage.removeItem('msg_cloud_synced_at');
     localStorage.removeItem('msg_owner_tutorial_done');
     localStorage.removeItem('msg_tutorial_done');
+    cloudHydratedRef.current = false;
+    skipNextCloudSaveRef.current = false;
+    if (cloudSyncTimerRef.current) {
+      clearTimeout(cloudSyncTimerRef.current);
+      cloudSyncTimerRef.current = null;
+    }
     try {
       const toClear = [];
       for (let i = 0; i < localStorage.length; i++) {

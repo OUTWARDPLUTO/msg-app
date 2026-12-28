@@ -79,6 +79,7 @@ service cloud.firestore {
       match /devices/{installationId} { allow read, write: if isUser(uid); }
       match /notificationPreferences/{docId} { allow read, write: if isUser(uid); }
       match /notifPrefs/{docId} { allow read, write: if isUser(uid); }
+      match /memberData/{docId} { allow read, write: if isUser(uid); }
     }
 
     // ── Gym Code Lookup (single-doc get only; prevents cross-tenant gym enumeration) ──
@@ -108,6 +109,24 @@ service cloud.firestore {
       match /store_products/{productId} {
         allow read:  if isMemberOf(gymId) || isOwnerOf(gymId);
         allow write: if isOwnerOf(gymId);
+      }
+      // Member store reservations/orders (fulfilled by owner at desk)
+      match /store_orders/{orderId} {
+        allow read:   if isOwnerOf(gymId) || (isMemberOf(gymId) && resource.data.memberUid == request.auth.uid);
+        allow create: if isMemberOf(gymId) &&
+                         isUser(request.resource.data.memberUid) &&
+                         request.resource.data.gymId == gymId &&
+                         request.resource.data.status == 'pending' &&
+                         request.resource.data.price is number &&
+                         request.resource.data.price > 0 &&
+                         request.resource.data.quantity is number &&
+                         request.resource.data.quantity >= 1 &&
+                         request.resource.data.quantity <= 20 &&
+                         request.resource.data.createdAt == request.time;
+        allow update: if isOwnerOf(gymId) &&
+                         request.resource.data.diff(resource.data).affectedKeys()
+                           .hasOnly(['status', 'paidAt', 'fulfilledAt', 'updatedAt']);
+        allow delete: if false;
       }
       match /membership_plans/{planId} {
         allow read:  if isMemberOf(gymId) || isOwnerOf(gymId);

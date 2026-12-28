@@ -175,9 +175,9 @@ const defaultDeps = (overrides = {}) => ({
 });
 
 test('server pricing matches UI plan pricing', () => {
-  assert.equal(PLANS.trial.amount, 24900);
-  assert.equal(PLANS.monthly.amount, 99900);
-  assert.equal(PLANS.yearly.amount, 799900);
+  assert.equal(PLANS.trial.amount, 14900);
+  assert.equal(PLANS.monthly.amount, 49900);
+  assert.equal(PLANS.yearly.amount, 419900);
 });
 
 test('unauthenticated requests to protected endpoints return 401', async () => {

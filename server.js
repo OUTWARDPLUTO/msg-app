@@ -19,9 +19,9 @@ const cors = require('cors');
 const crypto = require('crypto');
 
 const PLANS = {
-  trial:   { amount: 24900,  days: 7 },
-  monthly: { amount: 99900,  days: 30 },
-  yearly:  { amount: 799900, days: 365 },
+  trial:   { amount: 14900,  days: 7 },
+  monthly: { amount: 49900,  days: 30 },
+  yearly:  { amount: 419900, days: 365 },
 };
 const DAY_MS = 86400000;
 const AI_MODELS = new Set(['meta-llama/llama-3.3-70b-instruct:free']);

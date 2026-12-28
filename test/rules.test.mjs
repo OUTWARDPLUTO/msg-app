@@ -224,3 +224,51 @@ test('payments ledger is owner-only create/read and strictly immutable', async (
   await assertFails(getDoc(doc(as('carol'), 'gyms/gymA/payments/p1')));
   await assertFails(setDoc(doc(as('bob'), 'gyms/gymA/payments/p2'), pay));
 });
+
+// ─── Phase 3: Member cloud sync & store orders ────────────────────────────────
+test('memberData cloud sync allows self read/write only and blocks cross-user access', async () => {
+  await assertSucceeds(setDoc(doc(as('carol'), 'users/carol/memberData/state'), { dietGoal: { kcal: 2200 }, updatedAt: serverTimestamp() }));
+  await assertSucceeds(getDoc(doc(as('carol'), 'users/carol/memberData/state')));
+  await assertFails(getDoc(doc(as('mallory'), 'users/carol/memberData/state')));
+  await assertFails(setDoc(doc(as('mallory'), 'users/carol/memberData/state'), { hacked: true }));
+  await assertFails(getDoc(doc(as('alice'), 'users/carol/memberData/state')));
+});
+
+test('store_orders enforces member-owned pending creation, owner-only fulfillment, and tenant isolation', async () => {
+  const validOrder = (o = {}) => ({
+    gymId: 'gymA',
+    memberUid: 'carol',
+    memberName: 'Carol',
+    productId: 'prod1',
+    productName: 'Whey Protein',
+    price: 2499,
+    quantity: 2,
+    totalAmount: 4998,
+    paymentMethod: 'qr',
+    status: 'pending',
+    createdAt: serverTimestamp(),
+    ...o,
+  });
+
+  // Member creates own pending order
+  await assertSucceeds(setDoc(doc(as('carol'), 'gyms/gymA/store_orders/ord1'), validOrder()));
+  await assertSucceeds(getDoc(doc(as('carol'), 'gyms/gymA/store_orders/ord1')));
+
+  // Denied invalid creates: fulfilled status, negative price, qty > 20, wrong memberUid, cross-tenant
+  await assertFails(setDoc(doc(as('carol'), 'gyms/gymA/store_orders/ordBadStatus'), validOrder({ status: 'fulfilled' })));
+  await assertFails(setDoc(doc(as('carol'), 'gyms/gymA/store_orders/ordNegPrice'), validOrder({ price: -10 })));
+  await assertFails(setDoc(doc(as('carol'), 'gyms/gymA/store_orders/ordBigQty'), validOrder({ quantity: 25 })));
+  await assertFails(setDoc(doc(as('carol'), 'gyms/gymA/store_orders/ordImpersonate'), validOrder({ memberUid: 'mallory' })));
+  await assertFails(setDoc(doc(as('carol'), 'gyms/gymB/store_orders/ordCrossGym'), validOrder({ gymId: 'gymB' })));
+
+  // Cross-member read denied
+  await assertFails(getDoc(doc(as('mallory'), 'gyms/gymA/store_orders/ord1')));
+  await assertFails(getDoc(doc(as('bob'), 'gyms/gymA/store_orders/ord1')));
+
+  // Owner reads & updates status to fulfilled; cannot delete; member cannot update status
+  await assertSucceeds(getDoc(doc(as('alice'), 'gyms/gymA/store_orders/ord1')));
+  await assertFails(updateDoc(doc(as('carol'), 'gyms/gymA/store_orders/ord1'), { status: 'fulfilled' }));
+  await assertSucceeds(updateDoc(doc(as('alice'), 'gyms/gymA/store_orders/ord1'), { status: 'fulfilled', paidAt: serverTimestamp(), fulfilledAt: serverTimestamp(), updatedAt: serverTimestamp() }));
+  await assertFails(updateDoc(doc(as('alice'), 'gyms/gymA/store_orders/ord1'), { price: 1 }));
+  await assertFails(deleteDoc(doc(as('alice'), 'gyms/gymA/store_orders/ord1')));
+});

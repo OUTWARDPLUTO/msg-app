@@ -141,7 +141,7 @@ const PAYMENT_METHODS = [
   { key: 'bank', label: 'Bank Transfer', sub: 'Direct bank transfer' },
 ];
 
-export default function StoreSection({ gymId, setBackHandler }) {
+export default function StoreSection({ gymId, user, setBackHandler }) {
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filterCat, setFilterCat] = useState('All');
@@ -186,7 +186,7 @@ export default function StoreSection({ gymId, setBackHandler }) {
   );
 
   if (selected) {
-    return <ProductDetailSheet product={selected} gymInfo={gymInfo} onClose={() => setSelected(null)} />;
+    return <ProductDetailSheet product={selected} gymId={gymId} user={user} gymInfo={gymInfo} onClose={() => setSelected(null)} />;
   }
 
   return (
@@ -275,8 +275,52 @@ export default function StoreSection({ gymId, setBackHandler }) {
 }
 
 // ─── Product Detail Sheet ─────────────────────────────────────────────────────
-function ProductDetailSheet({ product, gymInfo, onClose }) {
-  const [payMethod, setPayMethod] = useState(null);
+function ProductDetailSheet({ product, gymId, user, gymInfo, onClose }) {
+  const [payMethod, setPayMethod] = useState('qr');
+  const [quantity, setQuantity] = useState(1);
+  const [placing, setPlacing] = useState(false);
+  const [orderError, setOrderError] = useState('');
+  const [placedOrder, setPlacedOrder] = useState(null);
+
+  const unitPrice = Number(product.price) || 0;
+  const totalAmount = unitPrice * quantity;
+
+  const handlePlaceOrder = async () => {
+    if (!gymId || !user?.uid || user.uid === 'demo') {
+      setOrderError('Please sign in with your member account to reserve an order.');
+      return;
+    }
+    if (unitPrice <= 0) {
+      setOrderError('Invalid product price. Please contact the gym desk.');
+      return;
+    }
+    setPlacing(true);
+    setOrderError('');
+    try {
+      const { getFBFirestore, serverTimestamp } = await import('../shared/firebase.js');
+      const db = await getFBFirestore();
+      const orderRef = db.collection(`gyms/${gymId}/store_orders`).doc();
+      const orderData = {
+        gymId,
+        memberUid: user.uid,
+        memberName: user.name || user.email || 'Member',
+        productId: product.id,
+        productName: product.name,
+        price: unitPrice,
+        quantity,
+        totalAmount,
+        paymentMethod: payMethod || 'qr',
+        status: 'pending',
+        createdAt: serverTimestamp(),
+      };
+      await orderRef.set(orderData);
+      setPlacedOrder({ id: orderRef.id, ...orderData });
+    } catch (e) {
+      console.warn('[MSG] store order create:', e);
+      setOrderError(e?.message || 'Could not place order. Please try again.');
+    }
+    setPlacing(false);
+  };
 
   return (
     <div style={{ paddingBottom: 24 }}>
@@ -301,7 +345,7 @@ function ProductDetailSheet({ product, gymInfo, onClose }) {
             <div style={{ fontFamily: fn, fontSize: 20, fontWeight: 800, color: C.text, lineHeight: 1.2, marginBottom: 4 }}>{product.name}</div>
             <div style={{ fontSize: 11, color: C.muted }}>{product.category}</div>
           </div>
-          <div style={{ fontFamily: fn, fontSize: 26, fontWeight: 800, color: C.accent }}>₹{product.price?.toLocaleString?.()}</div>
+          <div style={{ fontFamily: fn, fontSize: 26, fontWeight: 800, color: C.accent }}>₹{unitPrice.toLocaleString()}</div>
         </div>
 
         <div style={{
@@ -324,16 +368,66 @@ function ProductDetailSheet({ product, gymInfo, onClose }) {
           </Card>
         )}
 
-        {/* Payment Options */}
-        {product.inStock && (
+        {/* Order Confirmation Card */}
+        {placedOrder ? (
+          <Card style={{ padding: '18px 16px', background: C.green + '10', border: `1.5px solid ${C.green}55`, marginTop: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+              <CheckCircleIcon size={24} color={C.green} />
+              <div>
+                <div style={{ fontFamily: fn, fontSize: 16, fontWeight: 800, color: C.text }}>Order Reserved!</div>
+                <div style={{ fontSize: 11, color: C.sub }}>Show this ID at the gym desk</div>
+              </div>
+            </div>
+            <div style={{ background: C.bg, border: `1px solid ${C.border}`, borderRadius: 10, padding: '10px 12px', marginBottom: 12 }}>
+              <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Order ID</div>
+              <div style={{ fontFamily: fn, fontSize: 15, fontWeight: 800, color: C.accent, marginTop: 2, letterSpacing: '0.04em' }}>
+                {placedOrder.id.slice(0, 8).toUpperCase()}
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, color: C.sub, marginBottom: 4 }}>
+              <span>{placedOrder.productName} × {placedOrder.quantity}</span>
+              <strong style={{ color: C.text }}>₹{placedOrder.totalAmount.toLocaleString()}</strong>
+            </div>
+            <div style={{ fontSize: 11, color: C.muted, marginBottom: 14 }}>
+              Status: Pending · Pay at {gymInfo?.name || 'gym'} front desk ({placedOrder.paymentMethod?.toUpperCase()})
+            </div>
+            <button onClick={onClose} style={{
+              width: '100%', padding: '12px', background: C.accent, border: 'none', borderRadius: 12,
+              color: '#111', fontFamily: fn, fontWeight: 800, fontSize: 13, cursor: 'pointer',
+            }}>
+              Back to Store
+            </button>
+          </Card>
+        ) : product.inStock && (
           <div style={{ marginBottom: 8 }}>
-            <div style={{ fontFamily: fn, fontSize: 14, fontWeight: 800, color: C.text, marginBottom: 10 }}>How to Purchase</div>
+            {/* Quantity selector */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14, padding: '10px 14px', background: C.s2, border: `1px solid ${C.border}`, borderRadius: 12 }}>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 700, color: C.text }}>Quantity</div>
+                <div style={{ fontSize: 11, color: C.muted }}>Total: ₹{totalAmount.toLocaleString()}</div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <button onClick={() => setQuantity(q => Math.max(1, q - 1))} disabled={quantity <= 1} style={{
+                  width: 30, height: 30, borderRadius: 8, background: C.s3, border: `1px solid ${C.border}`,
+                  color: C.text, fontSize: 16, fontWeight: 700, cursor: quantity <= 1 ? 'not-allowed' : 'pointer',
+                  opacity: quantity <= 1 ? 0.4 : 1,
+                }}>−</button>
+                <span style={{ fontFamily: fn, fontSize: 15, fontWeight: 800, color: C.text, minWidth: 20, textAlign: 'center' }}>{quantity}</span>
+                <button onClick={() => setQuantity(q => Math.min(5, q + 1))} disabled={quantity >= 5} style={{
+                  width: 30, height: 30, borderRadius: 8, background: C.s3, border: `1px solid ${C.border}`,
+                  color: C.text, fontSize: 16, fontWeight: 700, cursor: quantity >= 5 ? 'not-allowed' : 'pointer',
+                  opacity: quantity >= 5 ? 0.4 : 1,
+                }}>+</button>
+              </div>
+            </div>
+
+            <div style={{ fontFamily: fn, fontSize: 14, fontWeight: 800, color: C.text, marginBottom: 10 }}>Preferred Payment Method</div>
             <div style={{ fontSize: 12, color: C.muted, marginBottom: 10, lineHeight: 1.5 }}>
-              Visit the gym counter and pay via any method below. The desk team will hand over your order.
+              Reserve your order now and pay at the gym desk when picking up.
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {PAYMENT_METHODS.map(pm => (
-                <button key={pm.key} onClick={() => setPayMethod(payMethod === pm.key ? null : pm.key)} style={{
+                <button key={pm.key} onClick={() => setPayMethod(pm.key)} style={{
                   display: 'flex', alignItems: 'center', gap: 12, padding: '12px 14px',
                   background: payMethod === pm.key ? C.accent + '15' : C.s2,
                   border: `1px solid ${payMethod === pm.key ? C.accent : C.border}`,
@@ -350,27 +444,31 @@ function ProductDetailSheet({ product, gymInfo, onClose }) {
               ))}
             </div>
 
-            {payMethod === 'qr' && (
-              <div style={{ marginTop: 12, padding: '14px', background: C.s3, border: `1px solid ${C.border}`, borderRadius: 12, textAlign: 'center' }}>
-                <div style={{ fontSize: 11, color: C.muted, marginBottom: 8 }}>Ask the gym desk to scan the QR code for payment.</div>
-                <div style={{ fontSize: 13, color: C.sub, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}><LocationPinIcon size={14} color={C.accent} /><span>Visit the gym counter to pay</span></div>
+            {orderError && (
+              <div style={{ marginTop: 12, padding: '10px 12px', background: C.red + '18', border: `1px solid ${C.red}44`, borderRadius: 10, fontSize: 12, color: C.red, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <WarningIcon size={14} color={C.red} /> <span>{orderError}</span>
               </div>
             )}
-            {payMethod === 'razorpay' && (
-              <div style={{ marginTop: 12, padding: '14px', background: C.blue + '0D', border: `1px solid ${C.blue}33`, borderRadius: 12 }}>
-                <div style={{ fontSize: 11, color: C.sub, marginBottom: 10, lineHeight: 1.5 }}>Online payment via Razorpay. You'll be directed to a secure payment page.</div>
-                <button style={{ width: '100%', padding: '11px', background: C.blue, border: 'none', borderRadius: 10, color: '#fff', fontFamily: fn, fontWeight: 800, fontSize: 13, cursor: 'pointer' }}
-                  onClick={() => { alert('Contact gym for payment link. Integration coming soon!'); }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}><CreditCardIcon size={15} color="#fff" />Pay ₹{product.price?.toLocaleString?.()} Now</span>
-                </button>
-              </div>
-            )}
-            {payMethod === 'bank' && (
-              <div style={{ marginTop: 12, padding: '14px', background: C.s3, border: `1px solid ${C.border}`, borderRadius: 12 }}>
-                <div style={{ fontSize: 11, color: C.muted, marginBottom: 8 }}>Transfer the amount and show confirmation to the gym desk.</div>
-                <div style={{ fontSize: 13, color: C.sub, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}><PaymentMethodIcon method="bank" size={15} color={C.accent} /><span>Ask gym staff for bank account details</span></div>
-              </div>
-            )}
+
+            <button
+              onClick={handlePlaceOrder}
+              disabled={placing}
+              style={{
+                marginTop: 14, width: '100%', padding: '14px',
+                background: C.accent, border: 'none', borderRadius: 12,
+                color: '#111', fontFamily: fn, fontWeight: 800, fontSize: 14,
+                cursor: placing ? 'wait' : 'pointer', opacity: placing ? 0.7 : 1,
+                display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8,
+              }}
+            >
+              <CreditCardIcon size={16} color="#111" />
+              <span>{placing ? 'Reserving Order…' : `Place Order / Reserve at Desk · ₹${totalAmount.toLocaleString()}`}</span>
+            </button>
+
+            <div style={{ marginTop: 10, fontSize: 11, color: C.muted, textAlign: 'center', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}>
+              <LocationPinIcon size={12} color={C.muted} />
+              <span>Pick up and complete payment at the front desk</span>
+            </div>
           </div>
         )}
       </div>

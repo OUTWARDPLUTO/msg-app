@@ -588,7 +588,7 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
               {subPlan === 'trial' && <CheckIcon size={14} color={C.accent} strokeWidth={3} />}
             </div>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-              <span style={{ fontFamily: fn, fontSize: 28, fontWeight: 800, color: C.accent }}>₹249</span>
+              <span style={{ fontFamily: fn, fontSize: 28, fontWeight: 800, color: C.accent }}>₹149</span>
             </div>
           </div>
           <div style={{ textAlign: 'right', flexShrink: 0 }}>
@@ -621,7 +621,7 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
               {subPlan === 'monthly' && <CheckIcon size={14} color={C.accent} strokeWidth={3} />}
             </div>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-              <span style={{ fontFamily: fn, fontSize: 28, fontWeight: 800, color: C.accent }}>₹999</span>
+              <span style={{ fontFamily: fn, fontSize: 28, fontWeight: 800, color: C.accent }}>₹499</span>
               <span style={{ fontSize: 13, color: C.muted }}>/month</span>
             </div>
           </div>
@@ -658,17 +658,17 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
               {subPlan === 'yearly' && <CheckIcon size={14} color={C.accent} strokeWidth={3} />}
             </div>
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-              <span style={{ fontFamily: fn, fontSize: 28, fontWeight: 800, color: C.accent }}>₹7,999</span>
+              <span style={{ fontFamily: fn, fontSize: 28, fontWeight: 800, color: C.accent }}>₹4,199</span>
               <span style={{ fontSize: 13, color: C.muted }}>/year</span>
             </div>
             <div style={{ marginTop: 4 }}>
-              <span style={{ fontSize: 12, color: C.muted, textDecoration: 'line-through', marginRight: 6 }}>₹11,988/year</span>
-              <span style={{ fontSize: 11, fontWeight: 700, color: C.green, background: C.green + '20', padding: '1px 7px', borderRadius: 4 }}>33% OFF</span>
+              <span style={{ fontSize: 12, color: C.muted, textDecoration: 'line-through', marginRight: 6 }}>₹5,988/year</span>
+              <span style={{ fontSize: 11, fontWeight: 700, color: C.green, background: C.green + '20', padding: '1px 7px', borderRadius: 4 }}>30% OFF</span>
             </div>
           </div>
           <div style={{ textAlign: 'right', flexShrink: 0 }}>
-            <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Just ₹666/mo</div>
-            <div style={{ fontSize: 11, color: C.sub, marginTop: 4 }}>Save ₹3,989</div>
+            <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Just ₹350/mo</div>
+            <div style={{ fontSize: 11, color: C.sub, marginTop: 4 }}>Save ₹1,789</div>
           </div>
         </div>
       </button>

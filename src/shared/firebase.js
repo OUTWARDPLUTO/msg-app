@@ -495,4 +495,32 @@ export async function uploadFile(path, file) {
   return await snap.ref.getDownloadURL();
 }
 
+// ─── Member Cloud Sync (users/{uid}/memberData/state) ─────────────────────────
+export async function loadMemberCloudState(uid) {
+  if (!uid || uid === 'demo') return null;
+  try {
+    const db = await getFBFirestore();
+    const snap = await db.doc(`users/${uid}/memberData/state`).get();
+    return snap.exists ? snap.data() : null;
+  } catch (e) {
+    console.warn('[MSG] loadMemberCloudState:', e?.message);
+    return null;
+  }
+}
+
+export async function saveMemberCloudState(uid, partialState) {
+  if (!uid || uid === 'demo') return false;
+  try {
+    const db = await getFBFirestore();
+    await db.doc(`users/${uid}/memberData/state`).set(
+      { ...partialState, updatedAt: serverTimestamp() },
+      { merge: true }
+    );
+    return true;
+  } catch (e) {
+    console.warn('[MSG] saveMemberCloudState:', e?.message);
+    return false;
+  }
+}
+
 

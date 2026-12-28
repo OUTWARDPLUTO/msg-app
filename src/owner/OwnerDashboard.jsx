@@ -206,9 +206,9 @@ function PremiumPopup({ onClose, onUpgrade }) {
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 24 }}>
           {[
-            { plan: 'trial',   label: '7-Day Trial', price: '₹249', badge: null },
-            { plan: 'monthly', label: 'Monthly', price: '₹999/mo', badge: null },
-            { plan: 'yearly',  label: 'Yearly',  price: '₹7,999/yr', badge: 'BEST VALUE — Save 33%' },
+            { plan: 'trial',   label: '7-Day Trial', price: '₹149', badge: null },
+            { plan: 'monthly', label: 'Monthly', price: '₹499/mo', badge: null },
+            { plan: 'yearly',  label: 'Yearly',  price: '₹4,199/yr', badge: 'BEST VALUE — Save 30%' },
           ].map(p => (
             <button key={p.plan} onClick={() => onUpgrade(p.plan)} style={{
               background: p.badge ? C.accent : 'rgba(255,255,255,0.08)',

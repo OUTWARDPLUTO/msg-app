@@ -12,3 +12,5 @@ android/
 .vercel
 .env*.local
 *.zip
+*.apk
+firebase-debug.log

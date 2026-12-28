@@ -768,3 +768,78 @@ exports.scheduledDailyEngagementDecay = onSchedule(
   }
 );
 
+// ─── 10. Scheduled Membership Expiry & Reminders ──────────────────────────────
+// Runs daily at 09:00 IST (03:30 UTC). Marks overdue memberships expired
+// (triggering onMembershipChange) and sends reminders 0–3 days before expiry.
+
+exports.scheduledMembershipExpiry = onSchedule(
+  { schedule: '30 3 * * *', timeZone: 'UTC', retryCount: 1 },
+  async () => {
+    const now = Date.now();
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const gymsSnap = await db.collection('gyms').get();
+
+    for (const gymDoc of gymsSnap.docs) {
+      const gymId = gymDoc.id;
+      try {
+        const membersSnap = await db.collection('members')
+          .where('gymId', '==', gymId)
+          .where('status', '==', 'active')
+          .get();
+
+        for (const mDoc of membersSnap.docs) {
+          const member = mDoc.data();
+          const { uid, name, membershipEndDate, membershipStatus, membershipPlanName } = member;
+          if (!uid || uid.startsWith('imported_') || !membershipEndDate) continue;
+
+          const endDate = membershipEndDate?.toDate
+            ? membershipEndDate.toDate()
+            : new Date(membershipEndDate);
+          const endMs = endDate.getTime();
+          if (Number.isNaN(endMs)) continue;
+
+          const endDateKey = endDate.toISOString().slice(0, 10);
+          const daysLeft = Math.ceil((endMs - now) / DAY_MS);
+
+          if (daysLeft < 0 && membershipStatus !== 'expired') {
+            const fresh = await claimIdempotencyKey(`mem_expired_${gymId}_${uid}_${endDateKey}`, 30 * DAY_MS);
+            if (!fresh) continue;
+
+            await mDoc.ref.update({
+              membershipStatus: 'expired',
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+            await db.collection(`gyms/${gymId}/membershipEvents`).add({
+              memberUid: uid,
+              memberName: name || 'Member',
+              type: 'expired',
+              planName: membershipPlanName || 'membership',
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          } else if (daysLeft >= 0 && daysLeft <= 3 && membershipStatus === 'active') {
+            const fresh = await claimIdempotencyKey(`mem_expiring_${gymId}_${uid}_${endDateKey}`, 7 * DAY_MS);
+            if (!fresh) continue;
+
+            const whenLabel = daysLeft === 0 ? 'today' : `in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`;
+            await sendToUser({
+              uid,
+              title: 'Membership Expiring Soon',
+              body: `Your ${membershipPlanName || 'gym'} membership expires ${whenLabel}. Renew at the front desk to keep training!`,
+              data: { route: 'membership', type: 'membership_reminder' },
+            });
+            await logDelivery({
+              gymId,
+              uid,
+              type: 'membership_reminder',
+              title: 'Membership Expiring Soon',
+              body: `Expires ${whenLabel}`,
+            });
+          }
+        }
+      } catch (err) {
+        console.warn(`[MSG] scheduledMembershipExpiry failed for gym ${gymId}:`, err.message);
+      }
+    }
+  }
+);
+

@@ -11,10 +11,10 @@ import { Card, Lbl, SettingsToggle, Spinner } from '../shared/primitives.jsx';
 import { getFBFirestore, checkSubscription, getAuthToken } from '../shared/firebase.js';
 
 export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
-  const [name, setName]     = useState(gymName || '');
+  const [name, setName] = useState(gymName || '');
   const [threshold, setThreshold] = useState(5);
-  const [saved, setSaved]   = useState(false);
-  const [code, setCode]     = useState('');
+  const [saved, setSaved] = useState(false);
+  const [code, setCode] = useState('');
   const [qrToken, setQrToken] = useState('');
   const [loading, setLoading] = useState(false);
   const [subData, setSubData] = useState(null);
@@ -163,7 +163,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
         setUseQr(s.useQr || false);
         setUseStaticQr(s.useStaticQr || false);
       }
-      
+
       if (ownerUid) {
         const sub = await checkSubscription(ownerUid);
         setSubData(sub);
@@ -198,7 +198,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
       <div style={{ padding: '0 20px' }}>
         <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '20px', marginBottom: 20 }}>
           <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 12 }}>Gym Code & QR</div>
-          
+
           {(!subData || !subData.active) ? (
             <div style={{ textAlign: 'center', padding: '24px 16px', background: C.bg, borderRadius: 12, border: `1px dashed ${C.border}` }}>
               <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 12 }}><ShieldLockIcon size={36} color={C.accent} /></div>
@@ -209,9 +209,9 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
               {code && code !== '—' && (
                 <div style={{ background: '#fff', padding: 12, borderRadius: 16, marginBottom: 16 }}>
-                  <img 
-                    src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${code}`} 
-                    alt="Gym QR Code" 
+                  <img
+                    src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${code}`}
+                    alt="Gym QR Code"
                     style={{ width: 140, height: 140, display: 'block' }}
                   />
                 </div>
@@ -230,7 +230,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
         <div style={{ background: C.s1, border: subData?.active ? `1px solid ${C.border}` : `2px solid ${C.accent}`, borderRadius: 16, padding: '20px', marginBottom: 20 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
             <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>Subscription</div>
-            <span style={{ 
+            <span style={{
               fontSize: 11, padding: '4px 10px', borderRadius: 12, fontFamily: fb, fontWeight: 700, textTransform: 'uppercase',
               background: subData?.active ? C.green + '22' : C.red + '22',
               color: subData?.active ? C.green : C.red
@@ -238,12 +238,12 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
               {subData?.active ? 'Active' : 'Inactive'}
             </span>
           </div>
-          
+
           {subData && (
             <div style={{ fontSize: 14, color: C.sub, fontFamily: fn, marginBottom: 16 }}>
               {subData.active ? (
                 <>
-                  Plan: <strong style={{ color: C.text, textTransform: 'capitalize' }}>{subData.plan}</strong> <br/>
+                  Plan: <strong style={{ color: C.text, textTransform: 'capitalize' }}>{subData.plan}</strong> <br />
                   Expires: {subData.expiresAt ? new Date(subData.expiresAt).toLocaleDateString('en-IN') : 'Forever'}
                 </>
               ) : (
@@ -272,7 +272,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
                   }}>
                     {plan}
                     <div style={{ fontSize: 11, marginTop: 6, color: subPlan === plan ? '#111' : C.sub, fontWeight: 600 }}>
-                      {plan === 'trial' ? '₹249' : plan === 'monthly' ? '₹999' : '₹7,999'}
+                      {plan === 'trial' ? '₹149' : plan === 'monthly' ? '₹499' : '₹4,199'}
                     </div>
                   </button>
                 ))}
@@ -330,7 +330,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
             </div>
             <SettingsToggle on={useGps} onTap={() => setUseGps(!useGps)} />
           </div>
-          
+
           {useGps && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 16, borderTop: `1px solid ${C.border}`, paddingTop: 16 }} className="msg-anim-fadein">
               <div style={{ display: 'flex', gap: 12 }}>
@@ -462,11 +462,11 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
       {showPreview && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 600, background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 24, boxSizing: 'border-box' }} className="msg-anim-fadein">
           <button onClick={() => setShowPreview(false)} style={{ position: 'absolute', top: 'calc(env(safe-area-inset-top, 0px) + 24px)', right: 24, background: 'rgba(255,255,255,0.1)', border: 'none', width: 44, height: 44, borderRadius: '50%', color: '#fff', fontSize: 24, cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>×</button>
-          
+
           <div style={{ background: '#fff', borderRadius: 24, padding: 24, marginBottom: 24, boxShadow: '0 20px 40px rgba(0,0,0,0.4)', textAlign: 'center' }}>
             <div style={{ color: '#111', fontFamily: fb, fontSize: 20, fontWeight: 800, marginBottom: 2 }}>{name || gymName}</div>
             <div style={{ color: '#666', fontFamily: fn, fontSize: 13, marginBottom: 20 }}>Scan at reception to check-in</div>
-            
+
             <img
               src={`https://api.qrserver.com/v1/create-qr-code/?size=300x300&color=000000&bgcolor=ffffff&qzone=1&data=${encodeURIComponent(`msg-checkin-static:${gymId}`)}`}
               alt="Static QR Code"
