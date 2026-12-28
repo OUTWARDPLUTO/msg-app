@@ -531,18 +531,24 @@ module.exports = { createApp, PLANS, AI_MODELS };
 
 // ── Production bootstrap ─────────────────────────────────────────────────────
 if (require.main === module) {
-  const admin = require('firebase-admin');
+  const { initializeApp, cert } = require('firebase-admin/app');
+  const { getFirestore } = require('firebase-admin/firestore');
+  const { getAuth } = require('firebase-admin/auth');
   const Razorpay = require('razorpay');
   let db = null, verifyIdToken = null, deleteAuthUser = null;
   if (process.env.FIREBASE_SERVICE_ACCOUNT_BASE64) {
     try {
-      const sa = JSON.parse(Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64, 'base64').toString());
-      admin.initializeApp({ credential: admin.credential.cert(sa) });
-      db = admin.firestore();
-      verifyIdToken = (t) => admin.auth().verifyIdToken(t);
-      deleteAuthUser = (uid) => admin.auth().deleteUser(uid);
+      const rawB64 = process.env.FIREBASE_SERVICE_ACCOUNT_BASE64.trim();
+      const sa = JSON.parse(Buffer.from(rawB64, 'base64').toString('utf8'));
+      initializeApp({ credential: cert(sa) });
+      db = getFirestore();
+      const auth = getAuth();
+      verifyIdToken = (t) => auth.verifyIdToken(t);
+      deleteAuthUser = (uid) => auth.deleteUser(uid);
       console.log('Firebase Admin initialized');
-    } catch { console.error('Failed to parse FIREBASE_SERVICE_ACCOUNT_BASE64'); }
+    } catch (err) {
+      console.error('Failed to initialize Firebase Admin:', err?.message || err);
+    }
   } else {
     console.warn('FIREBASE_SERVICE_ACCOUNT_BASE64 missing: authenticated routes will return 503.');
   }
