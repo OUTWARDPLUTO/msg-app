@@ -560,9 +560,10 @@ export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMod
               {/* Active pill background */}
               {active && (
                 <div className="msg-nav-indicator-glide" style={{
-                  position: 'absolute', top: 4, left: '50%', transform: 'translateX(-50%)',
+                  position: 'absolute', top: 4, left: 0, right: 0, margin: '0 auto',
                   width: 48, height: 32, borderRadius: 12,
                   background: `${C.accent}18`,
+                  pointerEvents: 'none',
                   transition: 'all 0.3s cubic-bezier(.22,.68,0,1.2)',
                 }} />
               )}
