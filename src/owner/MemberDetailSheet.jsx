@@ -11,9 +11,8 @@ import {
   CheckIcon,
   CloseIcon,
 } from '../components/visuals/index.js';
-import { Card, Lbl, ScoreRing, ModalShell, Spinner, Skeleton } from '../shared/primitives.jsx';
-import { getFBFirestore, getFBAuth, recordManualCheckIn, getTodayCheckIn } from '../shared/firebase.js';
-import { getStatusFromScore, computeEngagementScore } from '../shared/engagementScore.js';
+import { Card, Lbl, ModalShell, Spinner, Skeleton } from '../shared/primitives.jsx';
+import { getFBFirestore, getFBAuth, getAuthToken, recordManualCheckIn, getTodayCheckIn } from '../shared/firebase.js';
 
 function getJsDate(field) {
   if (!field) return null;
@@ -107,6 +106,45 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
     }
   }, [memberDetail?.coachingNotes]);
 
+  const [reminding, setReminding] = useState(false);
+  const [remindMsg, setRemindMsg] = useState(null);
+
+  const handleSendReminder = async () => {
+    if (!memberDetail?.uid || memberDetail.uid.startsWith('imported_') || reminding) return;
+    setReminding(true);
+    setRemindMsg(null);
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in again.');
+      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+      const end = getJsDate(memberDetail.membershipEndDate);
+      const daysLeft = end ? Math.ceil((end.getTime() - Date.now()) / 86400000) : null;
+      const r = await fetch(`${API_URL}/api/notifications/membership-reminder`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          gymId,
+          memberUid: memberDetail.uid,
+          type: daysLeft !== null && daysLeft < 0 ? 'expired' : 'reminder',
+          planName: memberDetail.membershipPlanName || 'membership',
+        }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'Failed to send reminder');
+      if (data.deviceCount === 0) {
+        setRemindMsg({ type: 'warn', text: 'No push device registered for this member yet.' });
+      } else {
+        setRemindMsg({ type: 'success', text: `Reminder sent to ${data.sentCount} device${data.sentCount === 1 ? '' : 's'}!` });
+      }
+    } catch (err) {
+      setRemindMsg({ type: 'error', text: err?.message || 'Could not send reminder.' });
+    }
+    setReminding(false);
+  };
+
   const handleSaveNotes = async () => {
     setSavingNotes(true);
     try {
@@ -146,7 +184,6 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
                   name: uData.name || member.name || 'Member',
                   email: uData.email || '',
                   status: 'active',
-                  engagementScore: uData.engagementScore || 0,
                   joinedAt: uData.createdAt || null
                 });
               }
@@ -516,120 +553,46 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
               </div>
             </div>
 
-            {/* Engagement Score & 4-Pillar Breakdown */}
+            {/* Activity & Plan Overview */}
             {(() => {
-              const eng = memberDetail?.engagementBreakdown ? {
-                score: memberDetail.engagementScore ?? 0,
-                status: memberDetail.engagementStatus || getStatusFromScore(memberDetail.engagementScore ?? 0).label,
-                color: getStatusFromScore(memberDetail.engagementScore ?? 0).color,
-                badgeBg: getStatusFromScore(memberDetail.engagementScore ?? 0).badgeBg,
-                breakdown: memberDetail.engagementBreakdown,
-                tips: [
-                  'Visit the gym or log an activity today to maintain your 15 recency points.',
-                  'Stay on track with your weekly workout target.',
-                  'Log body weight or measurements once weekly for progress points.',
-                ],
-              } : computeEngagementScore(activity, {
-                weeklyWorkoutTarget: memberDetail?.weeklyWorkoutTarget || 3,
-                lastActiveAt: memberDetail?.lastActiveAt,
-              });
+              const thirtyDaysAgo = Date.now() - 30 * 86400000;
+              const checkIns30d = (attendance || []).filter(a => {
+                const dt = getJsDate(a.checkedInAt) || (a.date ? new Date(a.date) : null);
+                return dt && dt.getTime() >= thirtyDaysAgo;
+              }).length;
 
-              const { consistency, workouts, habits, recency } = eng.breakdown || {};
+              const lastActDate = getJsDate(memberDetail?.lastActiveAt);
+              const lastActDays = lastActDate ? Math.floor((Date.now() - lastActDate.getTime()) / 86400000) : null;
+              const lastActiveLabel = lastActDays === null ? 'Never' : lastActDays <= 0 ? 'Today' : `${lastActDays}d ago`;
+              const lastActiveColor = lastActDays === null ? C.muted : lastActDays <= 3 ? C.green : lastActDays < 7 ? C.orange : C.red;
+
+              const endDate = getJsDate(memberDetail?.membershipEndDate);
+              const daysLeft = endDate ? Math.ceil((endDate.getTime() - Date.now()) / 86400000) : null;
+              const planStatus = daysLeft === null
+                ? { label: 'No Plan', color: C.muted }
+                : daysLeft < 0
+                ? { label: 'Expired', color: C.red }
+                : daysLeft <= 7
+                ? { label: `${daysLeft}d left`, color: C.orange }
+                : { label: 'Live', color: C.green };
 
               return (
                 <div style={{ marginBottom: 28, background: C.s1, borderRadius: 20, border: `1px solid ${C.border}`, padding: 20 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
-                    <div>
-                      <div style={{ fontSize: 18, fontFamily: fb, fontWeight: 700, color: C.text }}>Engagement Score</div>
-                      <div style={{ fontSize: 12, fontFamily: fn, color: C.sub }}>28-day rolling holistic activity</div>
+                  <div style={{ fontSize: 16, fontFamily: fb, fontWeight: 700, color: C.text, marginBottom: 14 }}>Activity & Plan Overview</div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
+                    <div style={{ background: C.s2, borderRadius: 14, padding: '12px 10px', textAlign: 'center' }}>
+                      <div style={{ fontSize: 22, fontFamily: fb, fontWeight: 800, color: C.accent, lineHeight: 1.1 }}>{checkIns30d}</div>
+                      <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 600, color: C.sub, marginTop: 4 }}>Check-ins (30d)</div>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                      <span style={{
-                        background: eng.badgeBg, color: eng.color,
-                        fontSize: 11, fontFamily: fb, fontWeight: 700,
-                        padding: '4px 10px', borderRadius: 20,
-                      }}>
-                        {eng.status}
-                      </span>
-                      <ScoreRing score={eng.score} size={48} strokeWidth={5} />
+                    <div style={{ background: C.s2, borderRadius: 14, padding: '12px 10px', textAlign: 'center' }}>
+                      <div style={{ fontSize: 17, fontFamily: fb, fontWeight: 800, color: lastActiveColor, lineHeight: 1.3 }}>{lastActiveLabel}</div>
+                      <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 600, color: C.sub, marginTop: 4 }}>Last Active</div>
                     </div>
-                  </div>
-
-                  {/* 4 Pillars */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                    {/* Consistency */}
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontFamily: fn, marginBottom: 5 }}>
-                        <span style={{ color: C.text, fontWeight: 600 }}>1. Consistency</span>
-                        <span style={{ color: C.accent, fontWeight: 700 }}>{consistency?.points ?? 0}/30 pts</span>
-                      </div>
-                      <div style={{ width: '100%', height: 6, background: C.s2, borderRadius: 3, overflow: 'hidden' }}>
-                        <div style={{ width: `${Math.min(100, ((consistency?.points || 0) / 30) * 100)}%`, height: '100%', background: C.accent, borderRadius: 3, transition: 'width 0.4s' }} />
-                      </div>
-                      <div style={{ fontSize: 11, fontFamily: fn, color: C.sub, marginTop: 4 }}>
-                        {consistency?.activeDays ?? 0} active days in past 28 days (target: 20)
-                      </div>
-                    </div>
-
-                    {/* Workout Adherence */}
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontFamily: fn, marginBottom: 5 }}>
-                        <span style={{ color: C.text, fontWeight: 600 }}>2. Workout Adherence</span>
-                        <span style={{ color: C.accent, fontWeight: 700 }}>{workouts?.points ?? 0}/30 pts</span>
-                      </div>
-                      <div style={{ width: '100%', height: 6, background: C.s2, borderRadius: 3, overflow: 'hidden' }}>
-                        <div style={{ width: `${Math.min(100, ((workouts?.points || 0) / 30) * 100)}%`, height: '100%', background: C.accent, borderRadius: 3, transition: 'width 0.4s' }} />
-                      </div>
-                      <div style={{ fontSize: 11, fontFamily: fn, color: C.sub, marginTop: 4 }}>
-                        {workouts?.completedDays ?? 0} of {workouts?.targetDays ?? 12} workout days completed ({workouts?.weeklyTarget ?? 3}/week goal)
-                      </div>
-                    </div>
-
-                    {/* Healthy Habits */}
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontFamily: fn, marginBottom: 5 }}>
-                        <span style={{ color: C.text, fontWeight: 600 }}>3. Healthy Habits</span>
-                        <span style={{ color: C.accent, fontWeight: 700 }}>{habits?.points ?? 0}/25 pts</span>
-                      </div>
-                      <div style={{ width: '100%', height: 6, background: C.s2, borderRadius: 3, overflow: 'hidden' }}>
-                        <div style={{ width: `${Math.min(100, ((habits?.points || 0) / 25) * 100)}%`, height: '100%', background: C.accent, borderRadius: 3, transition: 'width 0.4s' }} />
-                      </div>
-                      <div style={{ fontSize: 11, fontFamily: fn, color: C.sub, marginTop: 4 }}>
-                        Diet: {habits?.diet?.days ?? 0}d ({habits?.diet?.points ?? 0}p) • Check-ins: {habits?.checkIn?.days ?? 0}d ({habits?.checkIn?.points ?? 0}p) • Progress: {habits?.progress?.weeks ?? 0}w ({habits?.progress?.points ?? 0}p)
-                      </div>
-                    </div>
-
-                    {/* Recency */}
-                    <div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, fontFamily: fn, marginBottom: 5 }}>
-                        <span style={{ color: C.text, fontWeight: 600 }}>4. Recency</span>
-                        <span style={{ color: C.accent, fontWeight: 700 }}>{recency?.points ?? 0}/15 pts</span>
-                      </div>
-                      <div style={{ width: '100%', height: 6, background: C.s2, borderRadius: 3, overflow: 'hidden' }}>
-                        <div style={{ width: `${Math.min(100, ((recency?.points || 0) / 15) * 100)}%`, height: '100%', background: C.accent, borderRadius: 3, transition: 'width 0.4s' }} />
-                      </div>
-                      <div style={{ fontSize: 11, fontFamily: fn, color: C.sub, marginTop: 4 }}>
-                        {recency?.daysAgo === null ? 'No activity on record' : recency?.daysAgo === 0 ? 'Active today' : recency?.daysAgo === 1 ? 'Active yesterday' : `Last active ${recency?.daysAgo} days ago`}
-                      </div>
+                    <div style={{ background: C.s2, borderRadius: 14, padding: '12px 10px', textAlign: 'center' }}>
+                      <div style={{ fontSize: 17, fontFamily: fb, fontWeight: 800, color: planStatus.color, lineHeight: 1.3 }}>{planStatus.label}</div>
+                      <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 600, color: C.sub, marginTop: 4 }}>Plan Status</div>
                     </div>
                   </div>
-
-                  {/* What improves your score guidance */}
-                  {eng.tips && eng.tips.length > 0 && (
-                    <div style={{ marginTop: 16, paddingTop: 14, borderTop: `1px solid ${C.border}` }}>
-                      <div style={{ fontSize: 12, fontFamily: fb, fontWeight: 700, color: C.text, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><LightbulbIcon size={13} color="#f59e0b" /><span>What improves this score?</span></span>
-                      </div>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        {eng.tips.map((tip, idx) => (
-                          <div key={idx} style={{ fontSize: 12, fontFamily: fn, color: C.sub, display: 'flex', alignItems: 'flex-start', gap: 6 }}>
-                            <span style={{ color: C.accent }}>•</span>
-                            <span>{tip}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
                 </div>
               );
             })()}
@@ -694,27 +657,59 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
             </div>
 
             {/* Subscription Details */}
-            <div style={{ marginBottom: 28 }}>
-              <div style={{ fontSize: 18, fontFamily: fb, fontWeight: 700, color: C.text, marginBottom: 16 }}>Subscription Details</div>
-              <div style={{ background: C.s1, borderRadius: 16, border: `1px solid ${C.border}`, padding: '0 16px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '16px 0', borderBottom: `1px solid ${C.border}` }}>
-                  <div style={{ fontSize: 14, fontFamily: fn, color: C.sub }}>Plan Type</div>
-                  <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 600, color: C.text }}>Premium Plan</div>
+            {(() => {
+              const endDt = getJsDate(memberDetail?.membershipEndDate);
+              const endLabel = endDt ? endDt.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+              const canRemind = Boolean(memberDetail?.uid && !memberDetail.uid.startsWith('imported_') && endDt);
+              return (
+                <div style={{ marginBottom: 28 }}>
+                  <div style={{ fontSize: 18, fontFamily: fb, fontWeight: 700, color: C.text, marginBottom: 16 }}>Subscription Details</div>
+                  <div style={{ background: C.s1, borderRadius: 16, border: `1px solid ${C.border}`, padding: '0 16px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '16px 0', borderBottom: `1px solid ${C.border}` }}>
+                      <div style={{ fontSize: 14, fontFamily: fn, color: C.sub }}>Plan Type</div>
+                      <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 600, color: C.text }}>{memberDetail?.membershipPlanName || 'No active plan'}</div>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '16px 0', borderBottom: `1px solid ${C.border}` }}>
+                      <div style={{ fontSize: 14, fontFamily: fn, color: C.sub }}>Status</div>
+                      <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 600, color: statusColor }}>{statusText}</div>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '16px 0', borderBottom: `1px solid ${C.border}` }}>
+                      <div style={{ fontSize: 14, fontFamily: fn, color: C.sub }}>Joined Gym On</div>
+                      <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 600, color: C.text }}>{getJoinedDate(memberDetail)}</div>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', padding: '16px 0' }}>
+                      <div style={{ fontSize: 14, fontFamily: fn, color: C.sub }}>Valid Until</div>
+                      <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 600, color: C.text }}>{endLabel}</div>
+                    </div>
+                  </div>
+                  {canRemind && (
+                    <div style={{ marginTop: 12 }}>
+                      <button
+                        type="button"
+                        disabled={reminding}
+                        onClick={handleSendReminder}
+                        style={{
+                          width: '100%', padding: '12px 16px',
+                          background: C.accent + '1A', border: `1px solid ${C.accent}55`,
+                          borderRadius: 12, color: C.accent, fontFamily: fb, fontWeight: 700,
+                          fontSize: 13, cursor: reminding ? 'wait' : 'pointer', opacity: reminding ? 0.7 : 1,
+                        }}
+                      >
+                        {reminding ? 'Sending reminder…' : 'Send Renewal Reminder'}
+                      </button>
+                      {remindMsg && (
+                        <div style={{
+                          marginTop: 8, fontSize: 12, fontFamily: fn, fontWeight: 600, textAlign: 'center',
+                          color: remindMsg.type === 'success' ? C.green : remindMsg.type === 'warn' ? C.orange : C.red,
+                        }}>
+                          {remindMsg.text}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '16px 0', borderBottom: `1px solid ${C.border}` }}>
-                  <div style={{ fontSize: 14, fontFamily: fn, color: C.sub }}>Status</div>
-                  <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 600, color: statusColor }}>{statusText}</div>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '16px 0', borderBottom: `1px solid ${C.border}` }}>
-                  <div style={{ fontSize: 14, fontFamily: fn, color: C.sub }}>Joined Gym On</div>
-                  <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 600, color: C.text }}>{getJoinedDate(memberDetail)}</div>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', padding: '16px 0' }}>
-                  <div style={{ fontSize: 14, fontFamily: fn, color: C.sub }}>Next Billing</div>
-                  <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 600, color: C.text }}>12 Aug, 2024</div>
-                </div>
-              </div>
-            </div>
+              );
+            })()}
 
             {/* Recent Activity / Actions */}
             <div>

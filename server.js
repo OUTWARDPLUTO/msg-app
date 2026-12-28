@@ -100,12 +100,13 @@ function makeCache(ttlMs = 15 * 60 * 1000, maxEntries = 200) {
  * @param {object} deps.db            Firestore (Admin) instance or compatible fake
  * @param {(token:string)=>Promise<{uid:string}>} deps.verifyIdToken
  * @param {(uid:string)=>Promise<void>} [deps.deleteAuthUser]
+ * @param {object} [deps.messaging]   Firebase Messaging (Admin) instance or compatible fake
  * @param {object} deps.razorpay      { orders: { create(opts) } }
  * @param {object} deps.env           process.env-like
  * @param {Function} [deps.fetchFn]
  * @param {()=>number} [deps.now]
  */
-function createApp({ db, verifyIdToken, deleteAuthUser, razorpay, env = process.env, fetchFn = globalThis.fetch, now = Date.now }) {
+function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env = process.env, fetchFn = globalThis.fetch, now = Date.now }) {
   const app = express();
   app.disable('x-powered-by');
   const allow = makeLimiter();
@@ -524,6 +525,527 @@ function createApp({ db, verifyIdToken, deleteAuthUser, razorpay, env = process.
     } catch (err) { handleErr(res, err, 'Account deletion failed'); }
   });
 
+  // ── Free Push Notifications & Membership Reminder Engine (Render + FCM) ───
+  const ALLOWED_CAMPAIGN_ROUTES = new Set(['home', 'workout', 'progress', 'diet', 'membership']);
+  const ALLOWED_AUDIENCE_TYPES = new Set(['all', 'inactive', 'selected', 'plan', 'expiring']);
+  const ALLOWED_REMINDER_TYPES = new Set(['reminder', 'assigned', 'expired', 'suspended']);
+
+  function toDateObj(raw) {
+    if (!raw) return null;
+    if (typeof raw.toDate === 'function') return raw.toDate();
+    if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? null : raw;
+    if (typeof raw === 'object' && typeof raw.seconds === 'number') return new Date(raw.seconds * 1000);
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function isQuietHour(quietStart, quietEnd, nowMs = now()) {
+    const hIST = new Date(nowMs + 330 * 60 * 1000).getUTCHours();
+    if (quietStart < quietEnd) return hIST >= quietStart && hIST < quietEnd;
+    return hIST >= quietStart || hIST < quietEnd;
+  }
+
+  function safeEqualStringHash(a, b) {
+    const ha = crypto.createHash('sha256').update(String(a)).digest();
+    const hb = crypto.createHash('sha256').update(String(b)).digest();
+    return crypto.timingSafeEqual(ha, hb);
+  }
+
+  async function getPrefs(uid, role) {
+    try {
+      const snap = await db.doc(`users/${uid}/notifPrefs/${role}`).get();
+      return snap.exists ? snap.data() : {};
+    } catch { return {}; }
+  }
+
+  async function claimIdempotencyKey(key, ttlMs = 7 * DAY_MS) {
+    const ref = db.doc(`notifIdempotency/${key}`);
+    try {
+      await db.runTransaction(async (txn) => {
+        const snap = await txn.get(ref);
+        if (snap.exists) throw new Error('duplicate');
+        txn.set(ref, { createdAt: new Date(now()), expiresAt: now() + ttlMs });
+      });
+      return true;
+    } catch { return false; }
+  }
+
+  async function logDelivery({ gymId, uid, type, title, body, campaignId = null }) {
+    try {
+      const ts = new Date(now());
+      await db.collection(`notifDelivery/${gymId}/logs`).add({
+        uid,
+        type,
+        title,
+        body,
+        campaignId,
+        sentDate: ts.toISOString().slice(0, 10),
+        sentAt: ts,
+      });
+    } catch {}
+  }
+
+  async function sendToUser({ uid, title, body, data = {} }) {
+    if (!db || !uid) return { sentCount: 0, deviceCount: 0 };
+    let devices = [];
+    try {
+      const snap = await db.collection(`users/${uid}/devices`).get();
+      devices = snap.docs
+        .map(d => ({ id: d.id, ...d.data() }))
+        .filter(d => d.notificationsEnabled && d.fcmToken);
+    } catch { return { sentCount: 0, deviceCount: 0 }; }
+
+    if (!devices.length) return { sentCount: 0, deviceCount: 0 };
+    if (!messaging) return { sentCount: 0, deviceCount: devices.length };
+
+    let sentCount = 0;
+    const staleTokens = [];
+    const safeData = Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v)]));
+
+    await Promise.all(devices.map(async (device) => {
+      try {
+        await messaging.send({
+          token: device.fcmToken,
+          notification: { title, body },
+          data: safeData,
+          android: {
+            notification: { channelId: 'msg_push', icon: 'ic_launcher_foreground' },
+            priority: 'high',
+          },
+          apns: {
+            payload: { aps: { badge: 1, sound: 'default' } },
+          },
+        });
+        sentCount += 1;
+      } catch (err) {
+        const code = err?.errorInfo?.code || err?.code || '';
+        if (
+          code === 'messaging/invalid-registration-token' ||
+          code === 'messaging/registration-token-not-registered' ||
+          code === 'messaging/invalid-argument'
+        ) {
+          staleTokens.push({ uid, installationId: device.installationId || device.id });
+        }
+      }
+    }));
+
+    for (const st of staleTokens) {
+      db.doc(`users/${st.uid}/devices/${st.installationId}`)
+        .update({ notificationsEnabled: false, staleAt: new Date(now()) })
+        .catch(() => {});
+    }
+    return { sentCount, deviceCount: devices.length };
+  }
+
+  async function executeCampaignDispatch({ gymId, campaignId, audience, title, body, route, callerUid = 'scheduler' }) {
+    const safeRoute = ALLOWED_CAMPAIGN_ROUTES.has(route) ? route : 'home';
+    const ts = new Date(now());
+    const today = ts.toISOString().slice(0, 10);
+
+    const membersSnap = await db.collection('members').where('gymId', '==', gymId).get();
+    const allActive = membersSnap.docs
+      .map(d => d.data())
+      .filter(m => m.status === 'active' && m.uid && !String(m.uid).startsWith('imported_'));
+
+    let targets = [];
+    if (audience.type === 'all') {
+      targets = allActive;
+    } else if (audience.type === 'inactive') {
+      const thresholdDays = Number(audience.inactiveDays) || 7;
+      const cutoffMs = now() - thresholdDays * DAY_MS;
+      targets = allActive.filter(m => {
+        const la = toDateObj(m.lastActiveAt);
+        return !la || la.getTime() < cutoffMs;
+      });
+    } else if (audience.type === 'selected') {
+      const selected = new Set(Array.isArray(audience.uids) ? audience.uids : []);
+      targets = allActive.filter(m => selected.has(m.uid));
+    } else if (audience.type === 'plan') {
+      targets = allActive.filter(m => m.membershipPlanId === audience.planId);
+    } else if (audience.type === 'expiring') {
+      targets = allActive.filter(m => {
+        const end = toDateObj(m.membershipEndDate);
+        if (!end) return false;
+        const daysLeft = Math.ceil((end.getTime() - now()) / DAY_MS);
+        return daysLeft <= 7;
+      });
+    }
+
+    const campaignRef = db.doc(`gyms/${gymId}/campaigns/${campaignId}`);
+    await campaignRef.set({
+      campaignId,
+      gymId,
+      audience,
+      title,
+      body,
+      route: safeRoute,
+      status: 'sending',
+      sentDate: today,
+      targetCount: targets.length,
+      createdBy: callerUid,
+      createdAt: ts,
+      sentAt: ts,
+    }, { merge: true });
+
+    let successCount = 0;
+    let skipCount = 0;
+
+    for (const m of targets) {
+      const prefs = await getPrefs(m.uid, 'member');
+      if (prefs.promotional === false || isQuietHour(prefs.quietHourStart ?? 22, prefs.quietHourEnd ?? 7)) {
+        skipCount += 1;
+        continue;
+      }
+      const { sentCount } = await sendToUser({
+        uid: m.uid,
+        title,
+        body,
+        data: { route: safeRoute, campaignId, type: 'campaign' },
+      });
+      if (sentCount > 0) {
+        successCount += 1;
+        await logDelivery({ gymId, uid: m.uid, type: 'campaign', title, body, campaignId });
+      }
+    }
+
+    await campaignRef.update({
+      status: 'sent',
+      successCount,
+      skipCount,
+      completedAt: new Date(now()),
+    });
+
+    return { status: 'sent', successCount, skipCount, total: targets.length };
+  }
+
+  app.post('/api/notifications/send-campaign', requireAuth, limit('campaign', 10, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Notifications not configured' });
+      const { gymId, audience, title, body, route = 'home', scheduleAt = null, campaignId } = req.body || {};
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(gymId || '')) return res.status(400).json({ error: 'Invalid gymId' });
+      if (typeof title !== 'string' || title.trim().length < 1 || title.trim().length > 120) {
+        return res.status(400).json({ error: 'Title must be 1 to 120 characters' });
+      }
+      if (typeof body !== 'string' || body.trim().length < 1 || body.trim().length > 500) {
+        return res.status(400).json({ error: 'Body must be 1 to 500 characters' });
+      }
+      if (!audience || typeof audience !== 'object' || !ALLOWED_AUDIENCE_TYPES.has(audience.type)) {
+        return res.status(400).json({ error: 'Invalid audience type' });
+      }
+      if (!ALLOWED_CAMPAIGN_ROUTES.has(route)) return res.status(400).json({ error: 'Invalid route' });
+      if (!/^[A-Za-z0-9_-]{6,80}$/.test(campaignId || '')) return res.status(400).json({ error: 'Invalid campaignId' });
+
+      const gymSnap = await db.doc(`gyms/${gymId}`).get();
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found' });
+      if (gymSnap.data().ownerUid !== req.uid) return res.status(403).json({ error: 'Not the owner of this gym' });
+
+      const today = new Date(now()).toISOString().slice(0, 10);
+      const cmpSnap = await db.collection(`gyms/${gymId}/campaigns`).get();
+      const todayCount = cmpSnap.docs.filter(d => d.data().sentDate === today).length;
+      if (todayCount >= 3) {
+        return res.status(429).json({ error: 'Campaign limit reached for today (max 3)' });
+      }
+
+      const fresh = await claimIdempotencyKey(`campaign_${campaignId}`, 30 * DAY_MS);
+      if (!fresh) return res.status(409).json({ error: 'Campaign already sent' });
+
+      const cleanTitle = title.trim();
+      const cleanBody = body.trim();
+      if (scheduleAt) {
+        const schedDate = new Date(scheduleAt);
+        if (!Number.isNaN(schedDate.getTime()) && schedDate.getTime() > now()) {
+          await db.doc(`gyms/${gymId}/campaigns/${campaignId}`).set({
+            campaignId,
+            gymId,
+            audience,
+            title: cleanTitle,
+            body: cleanBody,
+            route,
+            scheduleAt: schedDate.toISOString(),
+            status: 'scheduled',
+            sentDate: today,
+            createdBy: req.uid,
+            createdAt: new Date(now()),
+          });
+          return res.json({ status: 'scheduled', campaignId });
+        }
+      }
+
+      const result = await executeCampaignDispatch({
+        gymId, campaignId, audience, title: cleanTitle, body: cleanBody, route, callerUid: req.uid,
+      });
+      res.json(result);
+    } catch (err) { handleErr(res, err, 'Campaign send failed'); }
+  });
+
+  app.post('/api/notifications/membership-reminder', requireAuth, limit('mem-remind', 20, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Notifications not configured' });
+      const { gymId, memberUid, type = 'reminder', planName } = req.body || {};
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(gymId || '')) return res.status(400).json({ error: 'Invalid gymId' });
+      if (typeof memberUid !== 'string' || memberUid.length < 3 || memberUid.length > 128 || memberUid.startsWith('imported_')) {
+        return res.status(400).json({ error: 'Invalid memberUid' });
+      }
+      if (!ALLOWED_REMINDER_TYPES.has(type)) return res.status(400).json({ error: 'Invalid reminder type' });
+
+      const [gymSnap, memberSnap] = await Promise.all([
+        db.doc(`gyms/${gymId}`).get(),
+        db.doc(`members/${gymId}_${memberUid}`).get(),
+      ]);
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found' });
+      if (gymSnap.data().ownerUid !== req.uid) return res.status(403).json({ error: 'Not the owner of this gym' });
+      if (!memberSnap.exists) return res.status(404).json({ error: 'Member not found' });
+
+      const member = memberSnap.data();
+      const label = (typeof planName === 'string' && planName.trim()) || member.membershipPlanName || 'gym membership';
+      const gymName = gymSnap.data().name || 'your gym';
+      const messages = {
+        reminder: {
+          title: 'Membership Expiring Soon',
+          body: `Your ${label} at ${gymName} is coming up for renewal. Visit the front desk to keep training!`,
+        },
+        assigned: {
+          title: 'Membership Activated!',
+          body: `Your ${label} at ${gymName} is now active. See you in the gym!`,
+        },
+        expired: {
+          title: 'Your Membership Expired',
+          body: `Your ${label} at ${gymName} has expired. Renew at the desk to continue uninterrupted access.`,
+        },
+        suspended: {
+          title: 'Membership Suspended',
+          body: `Your ${label} at ${gymName} has been suspended. Please contact the gym front desk.`,
+        },
+      };
+      const msg = messages[type];
+      const { sentCount, deviceCount } = await sendToUser({
+        uid: memberUid,
+        title: msg.title,
+        body: msg.body,
+        data: { route: 'membership', type: `membership_${type}` },
+      });
+      await logDelivery({ gymId, uid: memberUid, type: `membership_${type}`, title: msg.title, body: msg.body });
+      if (type === 'reminder' || type === 'expired') {
+        await db.doc(`members/${gymId}_${memberUid}`).update({ lastReminderSentAt: new Date(now()) }).catch(() => {});
+      }
+      res.json({ success: true, sentCount, deviceCount });
+    } catch (err) { handleErr(res, err, 'Reminder send failed'); }
+  });
+
+  app.post('/api/notifications/member-joined', requireAuth, limit('mem-join', 5, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Notifications not configured' });
+      const { gymId, memberName } = req.body || {};
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(gymId || '')) return res.status(400).json({ error: 'Invalid gymId' });
+
+      const [userSnap, gymSnap] = await Promise.all([
+        db.doc(`users/${req.uid}`).get(),
+        db.doc(`gyms/${gymId}`).get(),
+      ]);
+      if (!userSnap.exists || userSnap.data().gymId !== gymId) {
+        return res.status(403).json({ error: 'Not a member of this gym' });
+      }
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found' });
+
+      const fresh = await claimIdempotencyKey(`new_member_${gymId}_${req.uid}`, 30 * DAY_MS);
+      if (!fresh) return res.json({ success: true, sentCount: 0, duplicate: true });
+
+      const ownerUid = gymSnap.data().ownerUid;
+      if (!ownerUid) return res.json({ success: true, sentCount: 0 });
+      const prefs = await getPrefs(ownerUid, 'owner');
+      if (prefs.newMembers === false) return res.json({ success: true, sentCount: 0, skipped: true });
+
+      const cleanName = (typeof memberName === 'string' && memberName.trim()) || userSnap.data().name || 'Someone';
+      const title = 'New Member Joined!';
+      const body = `${cleanName} just joined your gym.`;
+      const { sentCount } = await sendToUser({
+        uid: ownerUid,
+        title,
+        body,
+        data: { route: 'members', memberUid: req.uid },
+      });
+      await logDelivery({ gymId, uid: ownerUid, type: 'new_member', title, body });
+      res.json({ success: true, sentCount });
+    } catch (err) { handleErr(res, err, 'New member notification failed'); }
+  });
+
+  app.post('/api/cron/run', async (req, res) => {
+    const cronSecret = env.CRON_SECRET;
+    if (!cronSecret || !db) return res.status(503).json({ error: 'Cron not configured' });
+    const m = /^Bearer (.+)$/.exec(req.get('Authorization') || '');
+    if (!m || !safeEqualStringHash(m[1], cronSecret)) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const summary = {
+      ok: true,
+      expiredMarked: 0,
+      expiryRemindersSent: 0,
+      campaignsDispatched: 0,
+      inactivitySent: 0,
+      digestsSent: 0,
+    };
+
+    try {
+      const nowMs = now();
+      const nowIso = new Date(nowMs).toISOString();
+      const istDate = new Date(nowMs + 330 * 60 * 1000);
+      const istHour = istDate.getUTCHours();
+      const istDay = istDate.getUTCDay();
+      const istDateKey = istDate.toISOString().slice(0, 10);
+
+      const gymsSnap = await db.collection('gyms').get();
+      for (const gDoc of gymsSnap.docs) {
+        const gymId = gDoc.id;
+        const gym = gDoc.data() || {};
+        const ownerUid = gym.ownerUid;
+        const thresholdDays = Number(gym.settings?.inactivityThresholdDays) || 5;
+
+        const membersSnap = await db.collection('members').where('gymId', '==', gymId).get();
+        const activeMembers = membersSnap.docs
+          .map(d => ({ id: d.id, ...d.data() }))
+          .filter(mem => mem.status === 'active' && mem.uid && !String(mem.uid).startsWith('imported_'));
+
+        let expiringCount = 0;
+        let inactiveCount = 0;
+
+        for (const mem of activeMembers) {
+          const { uid, name, membershipEndDate, membershipStatus, membershipPlanName } = mem;
+          const endDate = toDateObj(membershipEndDate);
+
+          // 1. Membership expiry & 0–3 day reminders
+          if (endDate) {
+            const endDateKey = endDate.toISOString().slice(0, 10);
+            const daysLeft = Math.ceil((endDate.getTime() - nowMs) / DAY_MS);
+            if (daysLeft >= 0 && daysLeft <= 7) expiringCount += 1;
+
+            if (daysLeft < 0 && membershipStatus !== 'expired') {
+              const fresh = await claimIdempotencyKey(`mem_expired_${gymId}_${uid}_${endDateKey}`, 30 * DAY_MS);
+              if (fresh) {
+                await db.doc(`members/${mem.id}`).update({ membershipStatus: 'expired', updatedAt: new Date(nowMs) }).catch(() => {});
+                const mTitle = 'Your Membership Expired';
+                const mBody = `Your ${membershipPlanName || 'gym'} membership has expired. Renew to keep training!`;
+                await sendToUser({ uid, title: mTitle, body: mBody, data: { route: 'membership', type: 'membership_essential' } });
+                await logDelivery({ gymId, uid, type: 'membership', title: mTitle, body: mBody });
+                if (ownerUid) {
+                  const oPrefs = await getPrefs(ownerUid, 'owner');
+                  if (oPrefs.paymentExceptions !== false) {
+                    await sendToUser({
+                      uid: ownerUid,
+                      title: 'Membership Expired',
+                      body: `${name || 'A member'}'s ${membershipPlanName || 'membership'} has expired.`,
+                      data: { route: 'members', type: 'membership_exception' },
+                    });
+                  }
+                }
+                summary.expiredMarked += 1;
+              }
+            } else if (daysLeft >= 0 && daysLeft <= 3 && membershipStatus !== 'expired') {
+              const bucket = daysLeft <= 1 ? 'final' : '3d';
+              const fresh = await claimIdempotencyKey(`mem_expiring_${gymId}_${uid}_${endDateKey}_${bucket}`, 7 * DAY_MS);
+              if (fresh) {
+                const whenLabel = daysLeft === 0 ? 'today' : `in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`;
+                const title = 'Membership Expiring Soon';
+                const body = `Your ${membershipPlanName || 'gym'} membership expires ${whenLabel}. Renew at the front desk to keep training!`;
+                await sendToUser({ uid, title, body, data: { route: 'membership', type: 'membership_reminder' } });
+                await logDelivery({ gymId, uid, type: 'membership_reminder', title, body });
+                summary.expiryRemindersSent += 1;
+              }
+            }
+          }
+
+          // 3. Inactivity tracking & nudges
+          const userSnap = await db.doc(`users/${uid}`).get();
+          const userData = userSnap.exists ? userSnap.data() : {};
+          const lastActDate = toDateObj(userData.lastActiveAt || mem.lastActiveAt);
+          const inactiveDays = lastActDate ? (nowMs - lastActDate.getTime()) / DAY_MS : 999;
+          if (inactiveDays >= thresholdDays) inactiveCount += 1;
+
+          if (userSnap.exists && inactiveDays >= 2) {
+            const inactivity = userData.inactivity || {};
+            const lastNotifiedAt = toDateObj(inactivity.lastNotifiedAt);
+            const monthExpired = !lastNotifiedAt || (nowMs - lastNotifiedAt.getTime()) >= 30 * DAY_MS;
+            const notifCount = monthExpired ? 0 : (Number(inactivity.notifCountThisMonth) || 0);
+            const gapOk = !lastNotifiedAt || (nowMs - lastNotifiedAt.getTime()) >= 7 * DAY_MS;
+            if (notifCount < 3 && gapOk) {
+              const prefs = await getPrefs(uid, 'member');
+              if (prefs.inactivity !== false && !isQuietHour(prefs.quietHourStart ?? 22, prefs.quietHourEnd ?? 7, nowMs)) {
+                const bucket = inactiveDays > 365 ? 'dormant' : String(Math.floor(inactiveDays / 7));
+                const fresh = await claimIdempotencyKey(`inactivity_${uid}_${bucket}`, 8 * DAY_MS);
+                if (fresh) {
+                  let title, body;
+                  if (inactiveDays < 4) {
+                    title = 'Miss the gym?';
+                    body = `Hey ${name || 'there'}! It's been a couple days — a quick workout can reset your energy.`;
+                  } else if (inactiveDays < 8) {
+                    title = 'Time to come back!';
+                    body = `${name || 'Hey'}! It's been ${Math.floor(inactiveDays)} days. Let's keep your streak alive!`;
+                  } else {
+                    title = 'We miss you at the gym!';
+                    body = `${name || 'Hey'}! It's been a while since your last visit. One session makes all the difference.`;
+                  }
+                  const { sentCount } = await sendToUser({ uid, title, body, data: { route: 'home', type: 'inactivity' } });
+                  if (sentCount > 0) {
+                    await db.doc(`users/${uid}`).update({
+                      inactivity: {
+                        lastNotifiedAt: new Date(nowMs),
+                        notifCountThisMonth: monthExpired ? 1 : notifCount + 1,
+                        lastMessage: title,
+                      },
+                    }).catch(() => {});
+                    await logDelivery({ gymId, uid, type: 'inactivity', title, body });
+                    summary.inactivitySent += 1;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // 2. Scheduled Campaigns Dispatcher
+        const cmpSnap = await db.collection(`gyms/${gymId}/campaigns`).get();
+        for (const cDoc of cmpSnap.docs) {
+          const c = cDoc.data();
+          if (c.status !== 'scheduled' || !c.scheduleAt || c.scheduleAt > nowIso) continue;
+          const fresh = await claimIdempotencyKey(`sched_dispatch_${cDoc.id}`, 30 * DAY_MS);
+          if (!fresh) continue;
+          await executeCampaignDispatch({
+            gymId,
+            campaignId: cDoc.id,
+            audience: c.audience || { type: 'all' },
+            title: c.title,
+            body: c.body,
+            route: c.route || 'home',
+            callerUid: c.createdBy || 'scheduler',
+          });
+          summary.campaignsDispatched += 1;
+        }
+
+        // 4. Owner Morning Digest (08:00–11:59 IST, once per day)
+        if (ownerUid && istHour >= 8 && istHour < 12 && (expiringCount > 0 || inactiveCount > 0)) {
+          const oPrefs = await getPrefs(ownerUid, 'owner');
+          const digestMode = oPrefs.inactivityDigest || 'daily';
+          const allowToday = digestMode !== 'off' && (digestMode !== 'weekly' || istDay === 1);
+          if (allowToday && !isQuietHour(oPrefs.quietHourStart ?? 23, oPrefs.quietHourEnd ?? 7, nowMs)) {
+            const fresh = await claimIdempotencyKey(`digest_${gymId}_${istDateKey}`, 26 * 3600000);
+            if (fresh) {
+              const parts = [];
+              if (expiringCount > 0) parts.push(`${expiringCount} expiring this week`);
+              if (inactiveCount > 0) parts.push(`${inactiveCount} inactive (${thresholdDays}+d)`);
+              const title = 'Daily Gym Summary';
+              const body = `${parts.join(' · ')}. Tap to review.`;
+              await sendToUser({ uid: ownerUid, title, body, data: { route: 'dashboard', type: 'owner_digest', gymId } });
+              await logDelivery({ gymId, uid: ownerUid, type: 'owner_digest', title, body });
+              summary.digestsSent += 1;
+            }
+          }
+        }
+      }
+
+      res.json(summary);
+    } catch (err) { handleErr(res, err, 'Cron run failed'); }
+  });
+
   return app;
 }
 
@@ -534,8 +1056,9 @@ if (require.main === module) {
   const { initializeApp, cert } = require('firebase-admin/app');
   const { getFirestore } = require('firebase-admin/firestore');
   const { getAuth } = require('firebase-admin/auth');
+  const { getMessaging } = require('firebase-admin/messaging');
   const Razorpay = require('razorpay');
-  let db = null, verifyIdToken = null, deleteAuthUser = null;
+  let db = null, verifyIdToken = null, deleteAuthUser = null, messaging = null;
   if (process.env.FIREBASE_SERVICE_ACCOUNT_BASE64) {
     try {
       const rawB64 = process.env.FIREBASE_SERVICE_ACCOUNT_BASE64.trim();
@@ -545,7 +1068,8 @@ if (require.main === module) {
       const auth = getAuth();
       verifyIdToken = (t) => auth.verifyIdToken(t);
       deleteAuthUser = (uid) => auth.deleteUser(uid);
-      console.log('Firebase Admin initialized');
+      messaging = getMessaging();
+      console.log('Firebase Admin initialized (Auth, Firestore, Messaging)');
     } catch (err) {
       console.error('Failed to initialize Firebase Admin:', err?.message || err);
     }
@@ -558,5 +1082,5 @@ if (require.main === module) {
   if (!razorpay) console.warn('Razorpay keys missing: payment routes will return 503.');
 
   const PORT = process.env.PORT || 4000;
-  createApp({ db, verifyIdToken, deleteAuthUser, razorpay }).listen(PORT, () => console.log(`MSG API listening on :${PORT}`));
+  createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay }).listen(PORT, () => console.log(`MSG API listening on :${PORT}`));
 }

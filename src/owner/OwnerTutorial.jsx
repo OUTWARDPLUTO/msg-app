@@ -25,7 +25,7 @@ const SLIDES = [
   {
     icon: <UsersIcon size={28} color={C.accent} />,
     title: 'Manage Your Members',
-    body: 'Add members, track engagement scores, and see who is at risk of dropping off in the Alerts tab. Stay proactive.',
+    body: 'Add members, manage memberships, and get renewal & inactivity alerts in real time.',
     accent: '#4ECDC4',
   },
   {

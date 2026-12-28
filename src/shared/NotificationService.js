@@ -445,3 +445,48 @@ export function isInQuietHours(start, end) {
   if (start < end) return h >= start && h < end;
   return h >= start || h < end; // overnight wrap
 }
+
+// ─── On-Device Local Membership Expiry Reminders (100% free, works offline) ──
+const MEMBERSHIP_REMINDER_IDS = [71001, 71002, 71003];
+
+export async function scheduleLocalMembershipReminders({ endDate, planName = 'Gym Membership' }) {
+  try {
+    const { LocalNotifications } = await import('@capacitor/local-notifications');
+    const perm = await LocalNotifications.checkPermissions();
+    if (perm.display !== 'granted') return;
+
+    await LocalNotifications.cancel({
+      notifications: MEMBERSHIP_REMINDER_IDS.map(id => ({ id })),
+    }).catch(() => {});
+
+    const end = endDate?.toDate ? endDate.toDate() : new Date(endDate);
+    if (Number.isNaN(end.getTime())) return;
+
+    const nowMs = Date.now();
+    const candidates = [
+      { id: 71001, offsetDays: -3, title: 'Membership Expiring in 3 Days', body: `Your ${planName} expires soon. Renew at the front desk to keep your routine going!` },
+      { id: 71002, offsetDays: -1, title: 'Membership Expires Tomorrow', body: `Last day before your ${planName} expires. Visit reception to renew.` },
+      { id: 71003, offsetDays: 0,  title: 'Membership Expires Today', body: `Your ${planName} expires today. Renew at the gym desk to keep training uninterrupted.` },
+    ];
+
+    const toSchedule = [];
+    for (const c of candidates) {
+      const at = new Date(end.getFullYear(), end.getMonth(), end.getDate() + c.offsetDays, 9, 0, 0);
+      if (at.getTime() > nowMs + 60000) {
+        toSchedule.push({
+          id: c.id,
+          title: c.title,
+          body: c.body,
+          schedule: { at },
+          channelId: 'msg_push',
+          extra: { route: 'membership', type: 'membership_local_reminder' },
+        });
+      }
+    }
+    if (toSchedule.length > 0) {
+      await LocalNotifications.schedule({ notifications: toSchedule });
+    }
+  } catch {
+    // Web / unsupported — graceful no-op
+  }
+}

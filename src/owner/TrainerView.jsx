@@ -5,10 +5,10 @@
  *
  * Capabilities:
  *  - Multi-tenant: See ONLY members assigned to this trainer (where trainerUid == user.uid && gymId == gymId).
- *  - Dashboard Summary: Total assigned, On Track (80+), Building (60-79), Needs Attention (35-59), Inactive (<35).
- *  - Today's Follow-ups: Highlights members needing immediate coaching intervention.
- *  - Member Roster: Search, engagement filter chips, and profile launcher.
- *  - Member Detail Sheet: 4-pillar engagement breakdown, activity timeline, attendance, and coaching notes.
+ *  - Dashboard Summary: Total assigned, Active Recently (≤3d), Needs Follow-up (4+ days), Renewals Due (≤7d).
+ *  - Today's Follow-ups: Highlights members needing coaching or renewal follow-up.
+ *  - Member Roster: Search, recency/renewal filter chips, and profile launcher.
+ *  - Member Detail Sheet: Activity & plan overview, activity timeline, attendance, and coaching notes.
  *  - Link Member: 6-character link code verification.
  *  - Resilient states: Loading skeleton, offline banner, empty states, and error handling with retry.
  */
@@ -27,7 +27,6 @@ import {
 } from '../components/visuals/index.js';
 import { Card, Lbl, Spinner, UserAvatar, Skeleton } from '../shared/primitives.jsx';
 import { getFBFirestore, serverTimestamp } from '../shared/firebase.js';
-import { getStatusFromScore } from '../shared/engagementScore.js';
 import MemberDetailSheet from './MemberDetailSheet.jsx';
 
 export default function TrainerView({ gymId, user, onLogout }) {
@@ -39,7 +38,7 @@ export default function TrainerView({ gymId, user, onLogout }) {
 
   // Navigation tab: 'dashboard' | 'members'
   const [tab, setTab] = useState('dashboard');
-  const [memberFilter, setMemberFilter] = useState('all'); // 'all' | 'needs_attention' | 'on_track' | 'inactive'
+  const [memberFilter, setMemberFilter] = useState('all'); // 'all' | 'active' | 'needs_attention' | 'inactive' | 'expiring'
   const [searchQuery, setSearchQuery] = useState('');
 
   // Member linking state
@@ -189,54 +188,63 @@ export default function TrainerView({ gymId, user, onLogout }) {
     setLinkLoading(false);
   };
 
-  // ── Metrics calculation using standardized thresholds ────────────────────────
+  // ── Metrics calculation using lastActiveAt recency & membership expiry ───────
   const metrics = useMemo(() => {
-    let onTrack = 0;
-    let building = 0;
+    let active = 0;
     let needsAttention = 0;
     let inactive = 0;
+    let expiring = 0;
 
     const now = Date.now();
     const followUps = [];
 
     members.forEach(m => {
-      const score = m.engagementScore !== undefined ? m.engagementScore : null;
-      const la = m.lastActiveAt?.toDate?.()?.getTime() || 0;
+      const la = m.lastActiveAt?.toDate?.()?.getTime() || (m.lastActiveAt ? new Date(m.lastActiveAt).getTime() : 0);
       const daysSince = la ? Math.floor((now - la) / (24 * 60 * 60 * 1000)) : 999;
 
+      let daysLeft = null;
+      if (m.membershipEndDate) {
+        const end = m.membershipEndDate?.toDate ? m.membershipEndDate.toDate() : new Date(m.membershipEndDate);
+        if (!Number.isNaN(end.getTime())) {
+          daysLeft = Math.ceil((end.getTime() - now) / (24 * 60 * 60 * 1000));
+        }
+      }
+      const isExpiring = daysLeft !== null && daysLeft <= 7;
+      if (isExpiring) expiring++;
+
       let status;
-      if (score !== null) {
-        status = getStatusFromScore(score);
+      if (daysSince <= 3) {
+        active++;
+        status = { key: 'active', label: daysSince === 0 ? 'Today' : `${daysSince}d ago`, color: C.green, badgeBg: C.green + '20' };
+      } else if (daysSince < 7) {
+        needsAttention++;
+        status = { key: 'needs_attention', label: `${daysSince}d away`, color: C.orange, badgeBg: C.orange + '20' };
       } else {
-        // Fallback if score not yet computed
-        if (daysSince <= 2) status = { key: 'on_track', label: 'On track' };
-        else if (daysSince <= 4) status = { key: 'building', label: 'Building' };
-        else if (daysSince <= 7) status = { key: 'needs_attention', label: 'Needs attention' };
-        else status = { key: 'inactive', label: 'Inactive' };
+        inactive++;
+        status = { key: 'inactive', label: daysSince === 999 ? 'Never' : 'Inactive', color: C.red, badgeBg: C.red + '20' };
       }
 
-      if (status.key === 'on_track') onTrack++;
-      else if (status.key === 'building') building++;
-      else if (status.key === 'needs_attention') needsAttention++;
-      else inactive++;
-
-      // Today's follow-up trigger: needs attention, inactive for 4+ days, or score < 50
-      if (status.key === 'needs_attention' || status.key === 'inactive' || daysSince >= 4) {
+      if (daysSince >= 4 || isExpiring) {
+        const reason = isExpiring
+          ? (daysLeft < 0 ? 'Membership expired' : `Plan expires in ${daysLeft}d`)
+          : daysSince >= 7
+          ? 'Inactive for over a week'
+          : 'No check-in in 4+ days';
         followUps.push({
           ...m,
           _status: status,
-          _daysSince: daysSince === 999 ? 'Never' : `${daysSince}d ago`,
-          _reason: daysSince >= 7 ? 'Inactive for over a week' : daysSince >= 4 ? 'No check-in in 4+ days' : 'Engagement score dropped',
+          _daysSince: daysSince === 999 ? 'Never active' : `${daysSince}d ago`,
+          _reason: reason,
         });
       }
     });
 
     return {
       total: members.length,
-      onTrack,
-      building,
+      active,
       needsAttention,
       inactive,
+      expiring,
       followUps,
     };
   }, [members]);
@@ -244,16 +252,25 @@ export default function TrainerView({ gymId, user, onLogout }) {
   // ── Filtered members roster ─────────────────────────────────────────────────
   const filteredMembers = useMemo(() => {
     let list = members;
+    const now = Date.now();
+    const getDaysSince = (m) => {
+      const la = m.lastActiveAt?.toDate?.()?.getTime() || (m.lastActiveAt ? new Date(m.lastActiveAt).getTime() : 0);
+      return la ? Math.floor((now - la) / (24 * 60 * 60 * 1000)) : 999;
+    };
+    const isExpiring = (m) => {
+      if (!m.membershipEndDate) return false;
+      const end = m.membershipEndDate?.toDate ? m.membershipEndDate.toDate() : new Date(m.membershipEndDate);
+      return !Number.isNaN(end.getTime()) && Math.ceil((end.getTime() - now) / (24 * 60 * 60 * 1000)) <= 7;
+    };
 
-    // Filter chip
-    if (memberFilter === 'on_track') {
-      list = list.filter(m => (m.engagementScore !== undefined ? m.engagementScore >= 80 : false));
-    } else if (memberFilter === 'building') {
-      list = list.filter(m => (m.engagementScore !== undefined ? m.engagementScore >= 60 && m.engagementScore < 80 : false));
+    if (memberFilter === 'active') {
+      list = list.filter(m => getDaysSince(m) <= 3);
     } else if (memberFilter === 'needs_attention') {
-      list = list.filter(m => (m.engagementScore !== undefined ? m.engagementScore >= 35 && m.engagementScore < 60 : true));
+      list = list.filter(m => { const d = getDaysSince(m); return d >= 4 && d < 7; });
     } else if (memberFilter === 'inactive') {
-      list = list.filter(m => (m.engagementScore !== undefined ? m.engagementScore < 35 : false));
+      list = list.filter(m => getDaysSince(m) >= 7);
+    } else if (memberFilter === 'expiring') {
+      list = list.filter(isExpiring);
     }
 
     // Text search
@@ -398,24 +415,24 @@ export default function TrainerView({ gymId, user, onLogout }) {
                 <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>In your coaching squad</div>
               </div>
 
-              <div onClick={() => { setMemberFilter('needs_attention'); setTab('members'); }} style={{ background: metrics.needsAttention > 0 ? C.orange + '12' : C.s1, border: `1px solid ${metrics.needsAttention > 0 ? C.orange + '44' : C.border}`, borderRadius: 16, padding: '14px', cursor: 'pointer' }}>
-                <div style={{ fontSize: 11, color: metrics.needsAttention > 0 ? C.orange : C.muted, fontFamily: fb, fontWeight: 700, textTransform: 'uppercase' }}>Needs Attention</div>
-                <div style={{ fontSize: 28, fontFamily: fb, fontWeight: 800, color: metrics.needsAttention > 0 ? C.orange : C.text, marginTop: 4 }}>
+              <div onClick={() => { setMemberFilter('needs_attention'); setTab('members'); }} style={{ background: (metrics.needsAttention + metrics.inactive) > 0 ? C.orange + '12' : C.s1, border: `1px solid ${(metrics.needsAttention + metrics.inactive) > 0 ? C.orange + '44' : C.border}`, borderRadius: 16, padding: '14px', cursor: 'pointer' }}>
+                <div style={{ fontSize: 11, color: (metrics.needsAttention + metrics.inactive) > 0 ? C.orange : C.muted, fontFamily: fb, fontWeight: 700, textTransform: 'uppercase' }}>Needs Follow-up</div>
+                <div style={{ fontSize: 28, fontFamily: fb, fontWeight: 800, color: (metrics.needsAttention + metrics.inactive) > 0 ? C.orange : C.text, marginTop: 4 }}>
                   {metrics.needsAttention + metrics.inactive}
                 </div>
-                <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>Tap to review & follow up →</div>
+                <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>Inactive 4+ days →</div>
               </div>
 
-              <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '14px' }}>
-                <div style={{ fontSize: 11, color: C.green, fontFamily: fb, fontWeight: 700, textTransform: 'uppercase' }}>On Track</div>
-                <div style={{ fontSize: 28, fontFamily: fb, fontWeight: 800, color: C.green, marginTop: 4 }}>{metrics.onTrack}</div>
-                <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>High engagement (80+)</div>
+              <div onClick={() => { setMemberFilter('active'); setTab('members'); }} style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '14px', cursor: 'pointer' }}>
+                <div style={{ fontSize: 11, color: C.green, fontFamily: fb, fontWeight: 700, textTransform: 'uppercase' }}>Active Recently</div>
+                <div style={{ fontSize: 28, fontFamily: fb, fontWeight: 800, color: C.green, marginTop: 4 }}>{metrics.active}</div>
+                <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>Active in last 3d</div>
               </div>
 
-              <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '14px' }}>
-                <div style={{ fontSize: 11, color: C.blue, fontFamily: fb, fontWeight: 700, textTransform: 'uppercase' }}>Building Momentum</div>
-                <div style={{ fontSize: 28, fontFamily: fb, fontWeight: 800, color: C.blue, marginTop: 4 }}>{metrics.building}</div>
-                <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>Active habits (60-79)</div>
+              <div onClick={() => { setMemberFilter('expiring'); setTab('members'); }} style={{ background: metrics.expiring > 0 ? C.blue + '12' : C.s1, border: `1px solid ${metrics.expiring > 0 ? C.blue + '44' : C.border}`, borderRadius: 16, padding: '14px', cursor: 'pointer' }}>
+                <div style={{ fontSize: 11, color: C.blue, fontFamily: fb, fontWeight: 700, textTransform: 'uppercase' }}>Renewals Due</div>
+                <div style={{ fontSize: 28, fontFamily: fb, fontWeight: 800, color: C.blue, marginTop: 4 }}>{metrics.expiring}</div>
+                <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>Plan expiring ≤ 7d</div>
               </div>
             </div>
 
@@ -440,7 +457,7 @@ export default function TrainerView({ gymId, user, onLogout }) {
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   {metrics.followUps.slice(0, 4).map(m => {
-                    const status = getStatusFromScore(m.engagementScore || 30);
+                    const status = m._status;
                     return (
                       <div key={m.id} onClick={() => setSelectedMember(m)} style={{
                         background: C.s1, border: `1px solid ${C.border}`, borderRadius: 14,
@@ -453,9 +470,9 @@ export default function TrainerView({ gymId, user, onLogout }) {
                         </div>
                         <div style={{
                           background: status.badgeBg, color: status.color,
-                          borderRadius: 8, padding: '4px 8px', fontSize: 11, fontFamily: fb, fontWeight: 800,
+                          borderRadius: 8, padding: '4px 8px', fontSize: 10, fontFamily: fb, fontWeight: 800, whiteSpace: 'nowrap',
                         }}>
-                          {m.engagementScore ?? '—'}
+                          {status.label}
                         </div>
                       </div>
                     );
@@ -538,10 +555,10 @@ export default function TrainerView({ gymId, user, onLogout }) {
             <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 14 }} className="msg-scroll">
               {[
                 { id: 'all', label: `All (${metrics.total})` },
-                { id: 'on_track', label: `On Track (${metrics.onTrack})` },
-                { id: 'building', label: `Building (${metrics.building})` },
-                { id: 'needs_attention', label: `Attention (${metrics.needsAttention})` },
+                { id: 'active', label: `Active (${metrics.active})` },
+                { id: 'needs_attention', label: `Needs Follow-up (${metrics.needsAttention})` },
                 { id: 'inactive', label: `Inactive (${metrics.inactive})` },
+                { id: 'expiring', label: `Renewals Due (${metrics.expiring})` },
               ].map(f => (
                 <button
                   key={f.id}
@@ -569,9 +586,15 @@ export default function TrainerView({ gymId, user, onLogout }) {
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {filteredMembers.map(m => {
-                  const status = getStatusFromScore(m.engagementScore || 30);
                   const lastActive = m.lastActiveAt?.toDate?.() || (m.lastActiveAt ? new Date(m.lastActiveAt) : null);
                   const daysAgo = lastActive ? Math.floor((Date.now() - lastActive.getTime()) / (24 * 60 * 60 * 1000)) : null;
+                  const pill = daysAgo === null
+                    ? { label: 'Never', sub: 'No check-in', color: C.red, bg: C.red + '20' }
+                    : daysAgo <= 3
+                    ? { label: 'Active', sub: daysAgo === 0 ? 'Today' : `${daysAgo}d ago`, color: C.green, bg: C.green + '20' }
+                    : daysAgo < 7
+                    ? { label: `${daysAgo}d away`, sub: 'Follow up', color: C.orange, bg: C.orange + '20' }
+                    : { label: 'Inactive', sub: `${daysAgo}d ago`, color: C.red, bg: C.red + '20' };
 
                   return (
                     <Card
@@ -593,22 +616,22 @@ export default function TrainerView({ gymId, user, onLogout }) {
                           </span>
                         </div>
                         <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>
-                          {m.email || 'No email'} · {daysAgo === null ? 'Never active' : daysAgo === 0 ? 'Active today' : `${daysAgo}d ago`}
+                          {m.membershipPlanName || m.email || 'No email'} · {daysAgo === null ? 'Never active' : daysAgo === 0 ? 'Active today' : `${daysAgo}d ago`}
                         </div>
                       </div>
 
-                      {/* Score Badge */}
+                      {/* Recency Status Pill */}
                       <div style={{
-                        display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2,
+                        display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2, flexShrink: 0,
                       }}>
                         <div style={{
-                          background: status.badgeBg, color: status.color,
-                          borderRadius: 8, padding: '3px 8px', fontSize: 12, fontFamily: fb, fontWeight: 800,
+                          background: pill.bg, color: pill.color,
+                          borderRadius: 8, padding: '3px 8px', fontSize: 11, fontFamily: fb, fontWeight: 800, whiteSpace: 'nowrap',
                         }}>
-                          {m.engagementScore !== undefined ? m.engagementScore : '—'}
+                          {pill.label}
                         </div>
-                        <div style={{ fontSize: 9, color: status.color, fontWeight: 700 }}>
-                          {status.label}
+                        <div style={{ fontSize: 9, color: pill.color, fontWeight: 700 }}>
+                          {pill.sub}
                         </div>
                       </div>
                     </Card>

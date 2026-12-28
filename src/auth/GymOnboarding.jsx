@@ -164,6 +164,19 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
           }),
           db.doc(`gyms/${gym.id}/member_codes/${user.uid.substring(0,6).toUpperCase()}`).set({ uid: user.uid }),
         ]);
+        // Fire-and-forget owner push notification (never blocks onboarding)
+        getAuthToken().then(token => {
+          if (!token) return;
+          const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+          fetch(`${API_URL}/api/notifications/member-joined`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${token}`,
+            },
+            body: JSON.stringify({ gymId: gym.id, memberName: user.name || '' }),
+          }).catch(() => {});
+        }).catch(() => {});
         onGymJoined(gym.id, 'member', gym.name);
       }
     } catch (e) {
@@ -678,7 +691,7 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
       <div className="ob-card-3" style={{ background: C.s2, border: `1px solid ${C.border}`, borderRadius: 14, padding: '14px 16px', marginBottom: 20 }}>
         <div style={{ fontSize: 11, color: C.muted, fontFamily: fb, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 10 }}>Everything Included</div>
         {[
-          [<BarChartIcon size={16} color={C.accent} />, 'Member engagement & retention dashboard'],
+          [<BarChartIcon size={16} color={C.accent} />, 'Member retention & renewal alerts dashboard'],
           [<WarningIcon size={16} color={C.orange} />, 'Inactive member alerts & insights'],
           [<CopyIcon size={16} color={C.accent} />, 'Unlimited member CSV import'],
           [<CalendarIcon size={16} color={C.accent} />, 'Live attendance tracking'],
@@ -733,7 +746,7 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
       }}>
         <div style={{ marginBottom: 6 }}><BarbellIcon size={30} color={C.accent} /></div>
         <div style={{ fontFamily: fn, fontSize: 17, fontWeight: 800, color: C.accent, marginBottom: 4 }}>I'm a Gym Owner</div>
-        <div style={{ fontSize: 13, color: C.sub, lineHeight: 1.5 }}>Create your gym, manage members, track engagement and retention.</div>
+        <div style={{ fontSize: 13, color: C.sub, lineHeight: 1.5 }}>Create your gym, manage members, track attendance, renewals and retention.</div>
       </button>
 
       <button onClick={() => setScreen('join')} className="ob-choice ob-card-3 ob-btn" style={{

@@ -14,7 +14,6 @@ import { UserAvatar } from '../shared/primitives.jsx';
 import { Card, Lbl, Hd } from './primitives.jsx';
 import { sanitizeString, validateNumber } from '../shared/security.js';
 import { calcStreak } from './utils.jsx';
-import { getStatusFromScore } from '../shared/engagementScore.js';
 // ─── Modal Shell ─────────────────────────────────────────────────────────────
 export { ModalShell } from '../shared/primitives.jsx';
 
@@ -64,28 +63,6 @@ export default function ProfileScreen({ onClose, progressLogs, dietGoal, mealLog
   const [draft, setDraft] = useState({ ...profile });
   const sp = (k, v) => setDraft(p => ({ ...p, [k]: v }));
 
-  const [score, setScore] = useState(0);
-  const [engagementData, setEngagementData] = useState(null);
-  useEffect(() => {
-    if (user?.uid && gymId && user.uid !== 'demo') {
-      import('../shared/firebase.js').then(async (f) => {
-        try {
-          const db = await f.getFBFirestore();
-          const doc = await db.doc(`members/${gymId}_${user.uid}`).get();
-          if (doc.exists) {
-            const d = doc.data();
-            setScore(d.engagementScore || 0);
-            setEngagementData({
-              score: d.engagementScore || 0,
-              status: d.engagementStatus || null,
-              breakdown: d.engagementBreakdown || null,
-            });
-          }
-        } catch (err) { console.warn('Failed to fetch engagement score:', err); }
-      });
-    }
-  }, [user?.uid, gymId]);
-
   const last = progressLogs[progressLogs.length - 1];
   const first = progressLogs[0];
   const realStreak = calcStreak(progressLogs); // weeks
@@ -96,7 +73,7 @@ export default function ProfileScreen({ onClose, progressLogs, dietGoal, mealLog
 
   const stats = [
     { label: 'Current Weight', val: last ? `${last.weight} kg` : '—', color: C.accent },
-    { label: 'Engagement Score', val: `${score} / 100`, color: C.blue },
+    { label: 'Meals Logged', val: `${mealLog.length}`, color: C.blue },
     { label: 'Check-in Streak', val: realStreak > 0 ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{`${realStreak} day${realStreak !== 1 ? 's' : ''}`} <AnimatedFlame size={13} /></span> : '—', color: C.orange },
     { label: 'Weight Change', val: weightChange !== null ? `${weightChange.toFixed(1)} kg` : '—', color: weightChange < 0 ? C.green : C.orange },
     { label: 'Entries Logged', val: `${progressLogs.length}`, color: C.purple },
@@ -321,55 +298,6 @@ export default function ProfileScreen({ onClose, progressLogs, dietGoal, mealLog
           </div>
         ))}
       </div>
-      {/* 28-day Rolling Engagement Breakdown */}
-      {engagementData?.breakdown && (
-        <div style={{ padding: '16px 16px 0' }}>
-          <div style={{ background: C.s2, border: `1px solid ${C.border}`, borderRadius: 14, padding: '14px 16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-              <div>
-                <div style={{ fontSize: 13, fontFamily: fb, fontWeight: 700, color: C.text }}>Engagement Breakdown</div>
-                <div style={{ fontSize: 11, fontFamily: fn, color: C.sub }}>28-day rolling window · 4 pillars</div>
-              </div>
-              <span style={{
-                background: getStatusFromScore(score).badgeBg,
-                color: getStatusFromScore(score).color,
-                fontSize: 10, fontFamily: fb, fontWeight: 700,
-                padding: '4px 8px', borderRadius: 12,
-              }}>
-                {engagementData.status || getStatusFromScore(score).label}
-              </span>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <div style={{ background: C.s3, borderRadius: 10, padding: '10px 12px' }}>
-                <div style={{ fontSize: 11, color: C.sub, fontFamily: fn }}>Consistency</div>
-                <div style={{ fontSize: 15, fontFamily: fb, fontWeight: 700, color: C.accent, marginTop: 2 }}>
-                  {engagementData.breakdown.consistency?.points ?? 0} <span style={{ fontSize: 11, color: C.sub }}>/ 30</span>
-                </div>
-              </div>
-              <div style={{ background: C.s3, borderRadius: 10, padding: '10px 12px' }}>
-                <div style={{ fontSize: 11, color: C.sub, fontFamily: fn }}>Workouts</div>
-                <div style={{ fontSize: 15, fontFamily: fb, fontWeight: 700, color: C.accent, marginTop: 2 }}>
-                  {engagementData.breakdown.workouts?.points ?? 0} <span style={{ fontSize: 11, color: C.sub }}>/ 30</span>
-                </div>
-              </div>
-              <div style={{ background: C.s3, borderRadius: 10, padding: '10px 12px' }}>
-                <div style={{ fontSize: 11, color: C.sub, fontFamily: fn }}>Healthy Habits</div>
-                <div style={{ fontSize: 15, fontFamily: fb, fontWeight: 700, color: C.accent, marginTop: 2 }}>
-                  {engagementData.breakdown.habits?.points ?? 0} <span style={{ fontSize: 11, color: C.sub }}>/ 25</span>
-                </div>
-              </div>
-              <div style={{ background: C.s3, borderRadius: 10, padding: '10px 12px' }}>
-                <div style={{ fontSize: 11, color: C.sub, fontFamily: fn }}>Recency</div>
-                <div style={{ fontSize: 15, fontFamily: fb, fontWeight: 700, color: C.accent, marginTop: 2 }}>
-                  {engagementData.breakdown.recency?.points ?? 0} <span style={{ fontSize: 11, color: C.sub }}>/ 15</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Achievements */}
       <div style={{ padding: '18px 16px 30px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>

@@ -504,7 +504,18 @@ export function MembershipCard({ uid, gymId, setBackHandler }) {
           db.doc(`members/${gymId}_${uid}`).get(),
           db.collection(`gyms/${gymId}/membership_plans`).where('isActive', '==', true).get(),
         ]);
-        if (memberSnap.exists) setMembership(memberSnap.data());
+        if (memberSnap.exists) {
+          const mData = memberSnap.data();
+          setMembership(mData);
+          if (mData.membershipEndDate) {
+            import('../shared/NotificationService.js')
+              .then(ns => ns.scheduleLocalMembershipReminders({
+                endDate: mData.membershipEndDate,
+                planName: mData.membershipPlanName || 'Gym Membership',
+              }))
+              .catch(() => {});
+          }
+        }
         setPlans(planSnap.docs.map(d => ({ id: d.id, ...d.data() })));
       } catch (e) { console.warn('Membership load:', e.message); }
       setLoading(false);

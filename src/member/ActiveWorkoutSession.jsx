@@ -282,7 +282,7 @@ export default function ActiveWorkoutSession({
             <AnimatedTrophy size={64} />
           </div>
           <div style={{ fontFamily: fn, fontWeight: 800, fontSize: 24, color: C.text, letterSpacing: '-0.02em' }}>Workout Completed!</div>
-          <div style={{ fontSize: 13, color: C.accent, fontWeight: 700, marginTop: 4 }}>+30 Engagement Points Earned</div>
+          <div style={{ fontSize: 13, color: C.accent, fontWeight: 700, marginTop: 4 }}>Session saved to your workout history</div>
         </div>
 
         {/* Summary Card */}

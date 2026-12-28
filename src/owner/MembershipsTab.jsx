@@ -2,7 +2,9 @@ import { useState, useEffect } from 'react';
 import { C, fn, fb } from '../shared/theme.js';
 import { NotesIcon, UsersIcon } from '../components/visuals/index.js';
 import { Card, Lbl, Skeleton } from '../shared/primitives.jsx';
-import { getFBFirestore, serverTimestamp } from '../shared/firebase.js';
+import { getFBFirestore, getAuthToken, serverTimestamp } from '../shared/firebase.js';
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
 // ─── Membership Plans Sub-Tab ─────────────────────────────────────────────────
 function PlansView({ gymId }) {
@@ -268,6 +270,39 @@ function MembersView({ gymId, initialFilter }) {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState(initialFilter || 'All');
   const [assignModal, setAssignModal] = useState(null); // member obj
+  const [remindStatus, setRemindStatus] = useState({}); // { [uid]: { busy, text, tone } }
+
+  const handleSendReminder = async (m, status) => {
+    if (!m?.uid || m.uid.startsWith('imported_')) return;
+    setRemindStatus(prev => ({ ...prev, [m.uid]: { busy: true, text: '', tone: C.sub } }));
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Sign in again');
+      const r = await fetch(`${API_URL}/api/notifications/membership-reminder`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          gymId,
+          memberUid: m.uid,
+          type: status === 'expired' ? 'expired' : 'reminder',
+          planName: m.membershipPlanName || 'membership',
+        }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'Failed');
+      setRemindStatus(prev => ({
+        ...prev,
+        [m.uid]: data.deviceCount === 0
+          ? { busy: false, text: 'No push device registered', tone: C.orange }
+          : { busy: false, text: 'Sent!', tone: C.green },
+      }));
+    } catch (e) {
+      setRemindStatus(prev => ({ ...prev, [m.uid]: { busy: false, text: e?.message || 'Failed', tone: C.red } }));
+    }
+  };
 
   useEffect(() => {
     if (initialFilter) setFilter(initialFilter);
@@ -384,14 +419,35 @@ function MembersView({ gymId, initialFilter }) {
                   </div>
                 </div>
                 <div style={{ height: 1, background: C.border, margin: '0 -16px 12px' }}></div>
-                <button onClick={() => setAssignModal(m)} style={{
-                  width: '100%', fontSize: 14, color: C.text, background: C.bg, border: `1px solid ${C.border}`,
-                  borderRadius: 12, padding: '12px', cursor: 'pointer', fontFamily: fb, fontWeight: 600, transition: 'all 0.2s ease',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
-                }}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="20" y1="8" x2="20" y2="14"></line><line x1="23" y1="11" x2="17" y2="11"></line></svg>
-                  Assign Plan
-                </button>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button onClick={() => setAssignModal(m)} style={{
+                    flex: 1, fontSize: 14, color: C.text, background: C.bg, border: `1px solid ${C.border}`,
+                    borderRadius: 12, padding: '12px', cursor: 'pointer', fontFamily: fb, fontWeight: 600, transition: 'all 0.2s ease',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
+                  }}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="8.5" cy="7" r="4"></circle><line x1="20" y1="8" x2="20" y2="14"></line><line x1="23" y1="11" x2="17" y2="11"></line></svg>
+                    Assign Plan
+                  </button>
+                  {(status === 'expiring' || status === 'expired') && m.uid && !m.uid.startsWith('imported_') && (
+                    <button
+                      disabled={remindStatus[m.uid]?.busy}
+                      onClick={() => handleSendReminder(m, status)}
+                      style={{
+                        padding: '12px 16px', fontSize: 13, fontFamily: fb, fontWeight: 700,
+                        background: cfg.color + '1A', border: `1px solid ${cfg.color}55`,
+                        borderRadius: 12, color: cfg.color, cursor: remindStatus[m.uid]?.busy ? 'wait' : 'pointer',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {remindStatus[m.uid]?.busy ? 'Sending…' : 'Remind'}
+                    </button>
+                  )}
+                </div>
+                {remindStatus[m.uid]?.text && (
+                  <div style={{ marginTop: 8, fontSize: 11, fontFamily: fn, fontWeight: 600, color: remindStatus[m.uid].tone, textAlign: 'right' }}>
+                    {remindStatus[m.uid].text}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -454,6 +510,25 @@ function AssignPlanModal({ gymId, member, plans, onSave, onClose }) {
           date: today,
           createdAt: serverTimestamp(),
         });
+      }
+      if (member.uid && !member.uid.startsWith('imported_')) {
+        // Fire-and-forget activation push notification
+        getAuthToken().then(token => {
+          if (!token) return;
+          fetch(`${API_URL}/api/notifications/membership-reminder`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              gymId,
+              memberUid: member.uid,
+              type: 'assigned',
+              planName: plan.name,
+            }),
+          }).catch(() => {});
+        }).catch(() => {});
       }
       onSave({ ...member, ...updates, membershipEndDate: end });
     } catch (e) { console.warn(e); }

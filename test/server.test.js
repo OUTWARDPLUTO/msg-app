@@ -71,6 +71,12 @@ function makeFakeDb(initialDocs = {}) {
       const filters = [];
       let max = Infinity;
       const q = {
+        async add(data) {
+          const id = `auto_${Math.random().toString(36).slice(2, 10)}`;
+          const path = `${name}/${id}`;
+          store.set(path, structuredClone(data));
+          return { id, path };
+        },
         where(field, op, value) {
           filters.push({ field, op, value });
           return q;
@@ -609,5 +615,221 @@ test('DELETE /api/account requires confirmation, blocks owner with members, and 
     const mAfter = (await db.doc(`members/${GYM_ID}_member_carol`).get()).data();
     assert.equal(mAfter.status, 'deleted');
     assert.equal(mAfter.email, '');
+  });
+});
+
+// ─── Free Render + FCM Push Notifications & Cron Tests ───────────────────────
+const DAY_MS = 86400000;
+const MORNING_IST_MS = Date.parse('2026-12-28T04:00:00.000Z'); // 09:30 IST (outside quiet hours, inside morning digest)
+
+async function seedNotifWorld() {
+  await db.doc(`users/${OWNER_UID}/devices/owner_dev`).set({
+    fcmToken: 'tok_owner', notificationsEnabled: true, installationId: 'owner_dev',
+  });
+  await db.doc('users/mem_expiring').set({
+    uid: 'mem_expiring', role: 'member', gymId: GYM_ID, name: 'Expiring Member',
+    lastActiveAt: new Date(MORNING_IST_MS - 1 * DAY_MS),
+  });
+  await db.doc('users/mem_expiring/devices/d1').set({
+    fcmToken: 'tok_expiring', notificationsEnabled: true, installationId: 'd1',
+  });
+  await db.doc(`members/${GYM_ID}_mem_expiring`).set({
+    uid: 'mem_expiring', gymId: GYM_ID, name: 'Expiring Member', status: 'active',
+    membershipPlanName: 'Monthly Gold', membershipStatus: 'active',
+    membershipEndDate: new Date(MORNING_IST_MS + 2 * DAY_MS),
+    lastActiveAt: new Date(MORNING_IST_MS - 1 * DAY_MS),
+  });
+
+  await db.doc('users/mem_overdue').set({
+    uid: 'mem_overdue', role: 'member', gymId: GYM_ID, name: 'Overdue Member',
+    lastActiveAt: new Date(MORNING_IST_MS - 10 * DAY_MS),
+  });
+  await db.doc('users/mem_overdue/devices/d2').set({
+    fcmToken: 'tok_overdue', notificationsEnabled: true, installationId: 'd2',
+  });
+  await db.doc(`members/${GYM_ID}_mem_overdue`).set({
+    uid: 'mem_overdue', gymId: GYM_ID, name: 'Overdue Member', status: 'active',
+    membershipPlanName: 'Monthly Basic', membershipStatus: 'active',
+    membershipEndDate: new Date(MORNING_IST_MS - 2 * DAY_MS),
+    lastActiveAt: new Date(MORNING_IST_MS - 10 * DAY_MS),
+  });
+
+  await db.doc('users/mem_optout').set({
+    uid: 'mem_optout', role: 'member', gymId: GYM_ID, name: 'Optout Member',
+    lastActiveAt: new Date(MORNING_IST_MS - 1 * DAY_MS),
+  });
+  await db.doc('users/mem_optout/devices/d3').set({
+    fcmToken: 'tok_optout', notificationsEnabled: true, installationId: 'd3',
+  });
+  await db.doc('users/mem_optout/notifPrefs/member').set({ promotional: false });
+  await db.doc(`members/${GYM_ID}_mem_optout`).set({
+    uid: 'mem_optout', gymId: GYM_ID, name: 'Optout Member', status: 'active',
+    membershipPlanName: 'Yearly Pro', membershipStatus: 'active',
+    membershipEndDate: new Date(MORNING_IST_MS + 60 * DAY_MS),
+    lastActiveAt: new Date(MORNING_IST_MS - 1 * DAY_MS),
+  });
+}
+
+test('POST /api/notifications/send-campaign enforces owner, opt-out, expiring audience, idempotency, and 3/day cap', async () => {
+  await seedNotifWorld();
+  nowMs = MORNING_IST_MS;
+  const sentMessages = [];
+  const fakeMessaging = { async send(m) { sentMessages.push(m); return 'msg_id'; } };
+
+  await withServer(defaultDeps({ messaging: fakeMessaging }), async (base) => {
+    const ownerHeaders = { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' };
+    const otherHeaders = { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' };
+
+    // Non-owner blocked
+    assert.equal((await fetch(`${base}/api/notifications/send-campaign`, {
+      method: 'POST', headers: otherHeaders,
+      body: JSON.stringify({ gymId: GYM_ID, audience: { type: 'all' }, title: 'Hi', body: 'World', route: 'home', campaignId: 'cmp_bad1' }),
+    })).status, 403);
+
+    // Campaign 1: all active (skips mem_optout)
+    const r1 = await fetch(`${base}/api/notifications/send-campaign`, {
+      method: 'POST', headers: ownerHeaders,
+      body: JSON.stringify({ gymId: GYM_ID, audience: { type: 'all' }, title: 'Hello', body: 'Gym update', route: 'home', campaignId: 'cmp_all1' }),
+    });
+    assert.equal(r1.status, 200);
+    const d1 = await r1.json();
+    assert.equal(d1.status, 'sent');
+    assert.equal(d1.successCount, 2);
+    assert.equal(d1.skipCount, 1);
+
+    // Replay same campaignId -> 409
+    assert.equal((await fetch(`${base}/api/notifications/send-campaign`, {
+      method: 'POST', headers: ownerHeaders,
+      body: JSON.stringify({ gymId: GYM_ID, audience: { type: 'all' }, title: 'Hello', body: 'Dup', route: 'home', campaignId: 'cmp_all1' }),
+    })).status, 409);
+
+    // Campaign 2: expiring audience only targets mem_expiring + mem_overdue
+    const r2 = await fetch(`${base}/api/notifications/send-campaign`, {
+      method: 'POST', headers: ownerHeaders,
+      body: JSON.stringify({ gymId: GYM_ID, audience: { type: 'expiring' }, title: 'Renew', body: 'Plan ending', route: 'membership', campaignId: 'cmp_exp1' }),
+    });
+    assert.equal(r2.status, 200);
+    const d2 = await r2.json();
+    assert.equal(d2.total, 2);
+    assert.equal(d2.successCount, 2);
+
+    // Campaign 3: scheduled future campaign
+    const r3 = await fetch(`${base}/api/notifications/send-campaign`, {
+      method: 'POST', headers: ownerHeaders,
+      body: JSON.stringify({
+        gymId: GYM_ID, audience: { type: 'selected', uids: ['mem_expiring'] },
+        title: 'Later', body: 'Scheduled note', route: 'home', campaignId: 'cmp_sch1',
+        scheduleAt: new Date(MORNING_IST_MS + 3600000).toISOString(),
+      }),
+    });
+    assert.equal(r3.status, 200);
+    assert.equal((await r3.json()).status, 'scheduled');
+
+    // Campaign 4: hits 3/day cap -> 429
+    assert.equal((await fetch(`${base}/api/notifications/send-campaign`, {
+      method: 'POST', headers: ownerHeaders,
+      body: JSON.stringify({ gymId: GYM_ID, audience: { type: 'all' }, title: '4th', body: 'Too many', route: 'home', campaignId: 'cmp_cap4' }),
+    })).status, 429);
+  });
+});
+
+test('POST /api/notifications/membership-reminder and member-joined enforce auth and deliver pushes', async () => {
+  await seedNotifWorld();
+  nowMs = MORNING_IST_MS;
+  const sentMessages = [];
+  const fakeMessaging = { async send(m) { sentMessages.push(m); return 'msg_id'; } };
+  await db.doc(`users/${OTHER_UID}`).set({ uid: OTHER_UID, role: 'member', gymId: GYM_ID, name: 'Mallory' });
+
+  await withServer(defaultDeps({ messaging: fakeMessaging }), async (base) => {
+    // Non-owner cannot send membership reminders
+    assert.equal((await fetch(`${base}/api/notifications/membership-reminder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' },
+      body: JSON.stringify({ gymId: GYM_ID, memberUid: 'mem_expiring', type: 'reminder' }),
+    })).status, 403);
+
+    // Owner sends reminder (essential: works even for opted-out members)
+    const rRem = await fetch(`${base}/api/notifications/membership-reminder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ gymId: GYM_ID, memberUid: 'mem_optout', type: 'reminder', planName: 'Yearly Pro' }),
+    });
+    assert.equal(rRem.status, 200);
+    const remData = await rRem.json();
+    assert.equal(remData.sentCount, 1);
+    assert.equal(sentMessages[0].token, 'tok_optout');
+
+    // Member joined notifies owner once (idempotent)
+    const j1 = await fetch(`${base}/api/notifications/member-joined`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' },
+      body: JSON.stringify({ gymId: GYM_ID, memberName: 'Mallory' }),
+    });
+    const j2 = await fetch(`${base}/api/notifications/member-joined`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' },
+      body: JSON.stringify({ gymId: GYM_ID, memberName: 'Mallory' }),
+    });
+    assert.equal((await j1.json()).sentCount, 1);
+    assert.equal((await j2.json()).duplicate, true);
+    assert.equal(sentMessages.filter(m => m.token === 'tok_owner').length, 1);
+  });
+});
+
+test('POST /api/cron/run requires CRON_SECRET, handles expiry/reminders/scheduled campaigns/digest idempotently', async () => {
+  await seedNotifWorld();
+  nowMs = MORNING_IST_MS;
+  const sentMessages = [];
+  const fakeMessaging = { async send(m) { sentMessages.push(m); return 'msg_id'; } };
+
+  // Seed a due scheduled campaign
+  await db.doc(`gyms/${GYM_ID}/campaigns/cmp_due1`).set({
+    campaignId: 'cmp_due1', gymId: GYM_ID, audience: { type: 'selected', uids: ['mem_expiring'] },
+    title: 'Due Campaign', body: 'Sending from cron', route: 'home', status: 'scheduled',
+    scheduleAt: new Date(MORNING_IST_MS - 60000).toISOString(), sentDate: '2026-12-28',
+  });
+
+  // Missing CRON_SECRET fails closed with 503
+  await withServer(defaultDeps({ messaging: fakeMessaging }), async (base) => {
+    assert.equal((await fetch(`${base}/api/cron/run`, { method: 'POST' })).status, 503);
+  });
+
+  await withServer(defaultDeps({
+    messaging: fakeMessaging,
+    env: { ...defaultDeps().env, CRON_SECRET: 'super_secret_cron_key' },
+  }), async (base) => {
+    // Bad secret rejected with 401
+    assert.equal((await fetch(`${base}/api/cron/run`, {
+      method: 'POST', headers: { Authorization: 'Bearer wrong' },
+    })).status, 401);
+
+    // First run executes all 4 jobs
+    const r1 = await fetch(`${base}/api/cron/run`, {
+      method: 'POST', headers: { Authorization: 'Bearer super_secret_cron_key' },
+    });
+    assert.equal(r1.status, 200);
+    const s1 = await r1.json();
+    assert.equal(s1.expiredMarked, 1);
+    assert.equal(s1.expiryRemindersSent, 1);
+    assert.equal(s1.campaignsDispatched, 1);
+    assert.equal(s1.inactivitySent, 1);
+    assert.equal(s1.digestsSent, 1);
+
+    // Overdue member marked expired in DB
+    assert.equal((await db.doc(`members/${GYM_ID}_mem_overdue`).get()).data().membershipStatus, 'expired');
+
+    // Second run is completely idempotent (zero duplicate pushes)
+    const countAfterFirst = sentMessages.length;
+    const r2 = await fetch(`${base}/api/cron/run`, {
+      method: 'POST', headers: { Authorization: 'Bearer super_secret_cron_key' },
+    });
+    assert.equal(r2.status, 200);
+    const s2 = await r2.json();
+    assert.equal(s2.expiredMarked, 0);
+    assert.equal(s2.expiryRemindersSent, 0);
+    assert.equal(s2.campaignsDispatched, 0);
+    assert.equal(s2.inactivitySent, 0);
+    assert.equal(s2.digestsSent, 0);
+    assert.equal(sentMessages.length, countAfterFirst);
   });
 });

@@ -6,7 +6,7 @@ import {
   CheckIcon,
   RefreshIcon,
 } from '../components/visuals/index.js';
-import { Card, Lbl, ScoreRing, StatusBadge, ModalShell, Spinner, Skeleton } from '../shared/primitives.jsx';
+import { Card, Lbl, StatusBadge, ModalShell, Spinner, Skeleton } from '../shared/primitives.jsx';
 import { getFBFirestore } from '../shared/firebase.js';
 import MemberDetailSheet from './MemberDetailSheet.jsx';
 import AlertsTab from './AlertsTab.jsx';
@@ -78,12 +78,6 @@ export default function MemberListTab({ gymId, gymCode = '', setBackHandler, onV
   };
 
   function computeStatus(member) {
-    const score = member.engagementScore;
-    if (score !== undefined && score !== null) {
-      if (score >= 60) return 'active';
-      if (score >= 35) return 'at-risk';
-      return 'inactive';
-    }
     const date = getJsDate(member.lastActiveAt);
     const la = date ? date.getTime() : 0;
     const now = Date.now();
@@ -249,7 +243,7 @@ export default function MemberListTab({ gymId, gymCode = '', setBackHandler, onV
                   {m.name || 'Unnamed Member'}
                 </div>
                 <div style={{ fontSize: 13, fontFamily: fn, color: C.sub }}>
-                  Premium Plan {/* Mocked as per image, replace with real plan later */}
+                  {m.membershipPlanName || 'No active plan'} · {lastSeenText(m)}
                 </div>
               </div>
               

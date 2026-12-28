@@ -28,18 +28,25 @@ import {
   CheckIcon,
 } from '../components/visuals/index.js';
 import { Spinner } from '../shared/primitives.jsx';
-import { getFBFirestore } from '../shared/firebase.js';
+import { getFBFirestore, getAuthToken } from '../shared/firebase.js';
 
-// ─── Callable Function Invoker ─────────────────────────────────────────────────
-// We call the Cloud Function via the Firebase compat SDK's functions().httpsCallable().
-async function callFunction(name, data) {
-  if (!window.firebase?.functions) {
-    throw new Error('Firebase Functions SDK is not available.');
-  }
-  const fn = window.firebase.functions();
-  const callable = fn.httpsCallable(name);
-  const result = await callable(data);
-  return result.data;
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+
+// ─── Notification API Invoker (Render + Firebase Admin Messaging) ─────────────
+async function sendCampaignRequest(data) {
+  const token = await getAuthToken();
+  if (!token) throw new Error('Please sign in again before sending notifications.');
+  const res = await fetch(`${API_URL}/api/notifications/send-campaign`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${token}`,
+    },
+    body: JSON.stringify(data),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.error || 'Send failed. Please try again.');
+  return payload;
 }
 
 // ─── Generate a stable campaign ID ───────────────────────────────────────────
@@ -50,6 +57,7 @@ function newCampaignId() {
 // ─── Audience types ────────────────────────────────────────────────────────────
 const AUDIENCE_TYPES = [
   { key: 'all',      label: 'All active members',    sub: 'Send to everyone currently in your gym', icon: <BroadcastIcon size={16} color={C.accent} /> },
+  { key: 'expiring', label: 'Expiring soon (≤ 7 days)', sub: 'Members whose plan expires this week or expired', icon: <ClockIcon size={16} color={C.accent} /> },
   { key: 'inactive', label: 'Inactive members',       sub: 'Members who have not visited recently', icon: <SleepIcon size={16} color={C.accent} /> },
   { key: 'plan',     label: 'Membership plan',        sub: 'Members on a specific membership plan', icon: <CreditCardIcon size={16} color={C.accent} /> },
   { key: 'selected', label: 'Selected members',       sub: 'Hand-pick specific members to notify', icon: <TargetIcon size={16} color={C.accent} /> },
@@ -110,6 +118,7 @@ export default function OwnerNotifCampaignTab({ gymId, ownerUid, onBack }) {
 
   const buildAudience = () => {
     if (audType === 'all')      return { type: 'all' };
+    if (audType === 'expiring') return { type: 'expiring' };
     if (audType === 'inactive') return { type: 'inactive', inactiveDays };
     if (audType === 'plan')     return { type: 'plan', planId };
     if (audType === 'selected') return { type: 'selected', uids: [...selectedUids] };
@@ -121,7 +130,7 @@ export default function OwnerNotifCampaignTab({ gymId, ownerUid, onBack }) {
     setSending(true);
     try {
       const campaignId = newCampaignId();
-      const res = await callFunction('sendCampaign', {
+      const res = await sendCampaignRequest({
         gymId,
         audience: buildAudience(),
         title: title.trim(),

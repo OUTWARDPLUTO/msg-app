@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { AreaChart, Area, XAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts';
 import { C, fn, fb } from '../shared/theme.js';
-import { Card, Lbl, ScoreRing, Spinner, UserAvatar } from '../shared/primitives.jsx';
+import { Card, Lbl, Spinner, UserAvatar } from '../shared/primitives.jsx';
 import { getFBFirestore, ensureGymCodeIndex } from '../shared/firebase.js';
 import { ErrorBoundary } from '../App.jsx';
 import MemberListTab from './MemberListTab.jsx';
@@ -639,18 +639,13 @@ function DashboardTab({
               const sevenDaysAgo = now - 7 * 86400000;
               const active   = members.filter(m => {
                 const la = m.lastActiveAt?.toDate?.()?.getTime() || 0;
-                const score = m.engagementScore !== undefined ? m.engagementScore : null;
-                if (score !== null) return score >= 60;
                 return la > threeDaysAgo;
               }).length;
               const atRisk   = members.filter(m => {
                 const la = m.lastActiveAt?.toDate?.()?.getTime() || 0;
-                const score = m.engagementScore !== undefined ? m.engagementScore : null;
-                if (score !== null) return score >= 35 && score < 60;
                 return la <= threeDaysAgo && la > sevenDaysAgo;
               }).length;
               const inactive = Math.max(0, total - active - atRisk);
-              const avgScore = total > 0 ? Math.round(members.reduce((s, m) => s + (m.engagementScore || 0), 0) / total) : 0;
               const weekAgo  = new Date(now - 7 * 86400000);
               const newMembers = members.filter(m => { const j = m.joinedAt?.toDate?.(); return j && j > weekAgo; }).length;
               const nowDate = new Date(now);
@@ -662,7 +657,7 @@ function DashboardTab({
                 if (daysLeft >= 0) liveCount++;
                 if (daysLeft >= 0 && daysLeft <= 7) expiringCount++;
               });
-              setStats({ total, active, atRisk, inactive, avgScore, newMembers, liveCount, expiringCount });
+              setStats({ total, active, atRisk, inactive, newMembers, liveCount, expiringCount });
             } catch (err) {
               console.warn('[DashboardTab] Error parsing members snapshot:', err);
             } finally {
@@ -908,15 +903,15 @@ function DashboardTab({
           </div>
           <div className="msg-cascade" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 }}>
             {[
-              { label: 'Total', count: stats?.total ?? 0, filter: 'All', color: C.text, sub: 'All registered' },
-              { label: 'Active', count: stats?.active ?? 0, filter: 'Active', color: C.green, sub: 'Score ≥ 60' },
-              { label: 'Inactive', count: stats?.inactive ?? 0, filter: 'Inactive', color: C.muted, sub: 'Score < 35' },
-              { label: 'Avg Score', count: stats?.avgScore ?? 0, filter: 'All', color: C.accent, sub: 'Engagement' },
+              { label: 'Total', count: stats?.total ?? 0, onClick: () => navigateToMembers ? navigateToMembers('All', 'directory') : setTab('members'), color: C.text, sub: 'All registered' },
+              { label: 'Active', count: stats?.active ?? 0, onClick: () => navigateToMembers ? navigateToMembers('Active', 'directory') : setTab('members'), color: C.green, sub: 'Last 3 days' },
+              { label: 'Inactive', count: stats?.inactive ?? 0, onClick: () => navigateToMembers ? navigateToMembers('Inactive', 'directory') : setTab('members'), color: C.muted, sub: '7+ days away' },
+              { label: 'Live Plans', count: stats?.liveCount ?? 0, onClick: () => navigateToMemberships ? navigateToMemberships('Live') : onNavigate('memberships'), color: C.accent, sub: 'Active plans' },
             ].map(item => (
               <button
                 key={item.label}
                 type="button"
-                onClick={() => navigateToMembers ? navigateToMembers(item.filter, 'directory') : setTab('members')}
+                onClick={item.onClick}
                 className="msg-card-scale"
                 style={{
                   background: isDark ? 'rgba(0,0,0,0.25)' : 'rgba(255,255,255,0.7)',
