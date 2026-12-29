@@ -5,7 +5,7 @@ import { UserAvatar } from './shared/primitives.jsx';
 import AmbientBackground from './shared/AmbientBackground.jsx';
 import msgLogoExact from './assets/msg_logo_exact.svg';
 import msgLogoWhite from './assets/msg_logo_white.svg';
-import { trackActivity } from './shared/firebase.js';
+import { trackActivity, updateUserDoc, getFBFirestore } from './shared/firebase.js';
 import { useIsDesktop } from './shared/useIsDesktop.js';
 import { getBrandConfig } from './shared/brand.js';
 import { AnimatedWarning, StarBadge, SunIcon, MoonIcon, LogoutIcon, UserIcon, SettingsIcon } from './components/visuals';
@@ -175,6 +175,30 @@ export default function MemberApp({
         user={user}
         onComplete={(completedUser) => {
           localStorage.setItem('msg_setup_done', '1');
+          if (completedUser?.profile) {
+            try { localStorage.setItem('msg_profile_details', JSON.stringify(completedUser.profile)); } catch {}
+          }
+          if (completedUser?.uid && completedUser.uid !== 'demo' && completedUser?.profile) {
+            const p = completedUser.profile;
+            const cleanPhone = String(p.phone || completedUser.phone || '').replace(/\D/g, '').slice(0, 15);
+            const cleanName = completedUser.name || user?.name || '';
+            const optIn = p.whatsappOptIn !== false;
+            updateUserDoc(completedUser.uid, {
+              ...(cleanName ? { name: cleanName } : {}),
+              ...(cleanPhone ? { phone: cleanPhone } : {}),
+              profile: p,
+            }).catch(() => {});
+            if (gymId) {
+              getFBFirestore().then(db => {
+                db.doc(`members/${gymId}_${completedUser.uid}`).update({
+                  ...(cleanName ? { name: cleanName } : {}),
+                  ...(cleanPhone ? { phone: cleanPhone } : {}),
+                  whatsappOptIn: optIn,
+                  profile: p,
+                }).catch(() => {});
+              }).catch(() => {});
+            }
+          }
           setSetupDone(true);
           if (!localStorage.getItem('msg_tutorial_done')) {
             setShowTutorial(true);

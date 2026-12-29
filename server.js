@@ -2310,6 +2310,474 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
     } catch (err) { handleErr(res, err, 'Cron run failed'); }
   });
 
+  // ── Per-Gym Automated 30-Min Rolling CSV Backups (Private GitHub Repo) ───
+  const MAX_BACKUPS_PER_GYM = 5;
+  const BACKUP_FILENAME_RE = /^backup-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.csv$/;
+  const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+  function getBackupGithubConfig() {
+    const repo = String(env.BACKUP_GITHUB_REPO || '').trim();
+    const token = String(env.BACKUP_GITHUB_TOKEN || '').trim();
+    const branch = String(env.BACKUP_GITHUB_BRANCH || 'main').trim() || 'main';
+    if (!repo || !token || !GITHUB_REPO_RE.test(repo)) return null;
+    return { repo, token, branch };
+  }
+
+  async function ghBackupRequest(relPath, { method = 'GET', body } = {}) {
+    const cfg = getBackupGithubConfig();
+    if (!cfg) {
+      const e = new Error('Backup storage not configured on server (set BACKUP_GITHUB_REPO and BACKUP_GITHUB_TOKEN).');
+      e.status = 503;
+      throw e;
+    }
+    const cleanPath = String(relPath || '').replace(/^\/+/, '');
+    const sep = cleanPath.includes('?') ? '&' : '?';
+    const url = method === 'GET'
+      ? `https://api.github.com/repos/${cfg.repo}/contents/${cleanPath}${sep}ref=${encodeURIComponent(cfg.branch)}`
+      : `https://api.github.com/repos/${cfg.repo}/contents/${cleanPath}`;
+
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetchFn(url, {
+        method,
+        signal: ctl.signal,
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'MSG-Backup-Engine',
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      return r;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function listGymBackupFiles(gymId) {
+    const r = await ghBackupRequest(`backups/${encodeURIComponent(gymId)}`);
+    if (r.status === 404) return [];
+    if (!r.ok) {
+      const e = new Error(`Failed to list backups (GitHub HTTP ${r.status}).`);
+      e.status = 502;
+      throw e;
+    }
+    const data = await r.json().catch(() => []);
+    if (!Array.isArray(data)) return [];
+    return data
+      .filter(f => f && f.type === 'file' && BACKUP_FILENAME_RE.test(f.name || ''))
+      .map(f => ({
+        filename: f.name,
+        size: Number(f.size) || 0,
+        sha: f.sha || '',
+        path: f.path || `backups/${gymId}/${f.name}`,
+      }))
+      .sort((a, b) => b.filename.localeCompare(a.filename));
+  }
+
+  async function fetchGymBackupCsv(gymId, filename) {
+    const r = await ghBackupRequest(`backups/${encodeURIComponent(gymId)}/${encodeURIComponent(filename)}`);
+    if (r.status === 404) {
+      const e = new Error('Backup file not found.');
+      e.status = 404;
+      throw e;
+    }
+    if (!r.ok) {
+      const e = new Error(`Failed to fetch backup file (GitHub HTTP ${r.status}).`);
+      e.status = 502;
+      throw e;
+    }
+    const data = await r.json().catch(() => ({}));
+    const b64 = String(data.content || '').replace(/\s+/g, '');
+    if (!b64) {
+      const e = new Error('Backup file is empty.');
+      e.status = 502;
+      throw e;
+    }
+    return Buffer.from(b64, 'base64').toString('utf8');
+  }
+
+  function formatBackupFilename(ms) {
+    const d = new Date(ms);
+    const p = (n) => String(n).padStart(2, '0');
+    return `backup-${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}_${p(d.getUTCHours())}-${p(d.getUTCMinutes())}-${p(d.getUTCSeconds())}.csv`;
+  }
+
+  function unescapeFormulaPrefix(val) {
+    const s = String(val === null || val === undefined ? '' : val);
+    if (s.length >= 2 && s[0] === "'" && /^[=+\-@\t\r]/.test(s[1])) {
+      return s.slice(1);
+    }
+    return s;
+  }
+
+  function buildGymBackupCsv({ members, planPrices, nowMs }) {
+    const header = [
+      'Member ID', 'Name', 'Phone', 'Email', 'Plan', 'Plan ID', 'Fee (INR)',
+      'Start Date', 'Expiry Date', 'Days Left', 'Status',
+      'WhatsApp Opt-In', 'Source', 'Joined At', 'UID',
+    ];
+    const lines = [header.map(escapeCsvCell).join(',')];
+    let activeCount = 0;
+
+    for (const m of members) {
+      if (m.status === 'deleted') continue;
+      activeCount += 1;
+      const startD = toDateObj(m.membershipStartDate);
+      const endD = toDateObj(m.membershipEndDate);
+      const joinedD = toDateObj(m.joinedAt);
+      const daysLeft = endD ? Math.ceil((endD.getTime() - nowMs) / DAY_MS) : '';
+      const fee = Number(m.membershipPlanPrice) || planPrices[m.membershipPlanId] || 0;
+      const row = [
+        m.memberCode || '',
+        m.name || '',
+        m.phone || '',
+        m.email || '',
+        m.membershipPlanName || '',
+        m.membershipPlanId || '',
+        fee,
+        startD ? startD.toISOString().slice(0, 10) : '',
+        endD ? endD.toISOString().slice(0, 10) : '',
+        daysLeft,
+        m.membershipStatus || m.status || '',
+        m.whatsappOptIn === false ? 'No' : 'Yes',
+        m.source || 'app',
+        joinedD ? joinedD.toISOString().slice(0, 10) : '',
+        m.uid || '',
+      ];
+      lines.push(row.map(escapeCsvCell).join(','));
+    }
+
+    return { csv: lines.join('\r\n'), activeCount };
+  }
+
+  async function runGymCsvBackup({ gymId, gym, force = false }) {
+    const cfg = getBackupGithubConfig();
+    if (!cfg) return { ok: false, unconfigured: true };
+
+    const nowMs = now();
+    const ts = new Date(nowMs);
+    const [membersSnap, plansSnap] = await Promise.all([
+      db.collection('members').where('gymId', '==', gymId).get(),
+      db.collection(`gyms/${gymId}/membership_plans`).get(),
+    ]);
+    const planPrices = {};
+    plansSnap.docs.forEach(d => { planPrices[d.id] = Number(d.data()?.price) || 0; });
+    const members = membersSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const { csv, activeCount } = buildGymBackupCsv({ members, planPrices, nowMs });
+
+    const prevMeta = gym?.backupMeta || {};
+    const prevHealthy = Number(prevMeta.lastHealthyCount) || 0;
+
+    // Anti-Corruption / Crash Guard: refuse to overwrite healthy snapshots on sudden collapse
+    if (!force && prevHealthy >= 3 && (activeCount === 0 || activeCount < Math.floor(prevHealthy * 0.5))) {
+      const errMsg = `Sudden member count drop detected (${prevHealthy} -> ${activeCount}). Backup skipped to protect healthy snapshots.`;
+      await db.doc(`gyms/${gymId}`).update({
+        backupMeta: {
+          ...prevMeta,
+          lastStatus: 'corruption_blocked',
+          lastCheckedAt: ts,
+          lastError: errMsg,
+        },
+      }).catch(() => {});
+
+      const alertText = `URGENT Backup Guard: ${gym?.name || 'Your gym'} member count dropped from ${prevHealthy} to ${activeCount}. Existing ${MAX_BACKUPS_PER_GYM} healthy CSV backups were protected. Open MSG Settings -> Backups to inspect or restore.`;
+      if (gym?.ownerUid) {
+        await sendToUser({
+          uid: gym.ownerUid,
+          title: 'URGENT: Backup Guard Triggered',
+          body: alertText,
+          data: { route: 'settings', type: 'backup_corruption_guard', gymId },
+        });
+        await logDelivery({ gymId, uid: gym.ownerUid, type: 'backup_corruption_guard', title: 'URGENT: Backup Guard Triggered', body: alertText });
+      }
+      const ownerPhone = normalizePhone(gym?.settings?.ownerWhatsAppPhone);
+      if (ownerPhone) {
+        await sendWhatsAppText({ to: ownerPhone, text: alertText });
+      }
+      return { ok: false, corruptionBlocked: true, prevHealthy, activeCount, error: errMsg };
+    }
+
+    const filename = formatBackupFilename(nowMs);
+    const putRes = await ghBackupRequest(`backups/${encodeURIComponent(gymId)}/${encodeURIComponent(filename)}`, {
+      method: 'PUT',
+      body: {
+        message: `Backup ${gymId} (${activeCount} members)`,
+        content: Buffer.from(csv, 'utf8').toString('base64'),
+        branch: cfg.branch,
+      },
+    });
+    if (!putRes.ok) {
+      const txt = await putRes.text().catch(() => '');
+      const e = new Error(`Failed to upload backup (GitHub HTTP ${putRes.status}): ${txt.slice(0, 120)}`);
+      e.status = 502;
+      throw e;
+    }
+
+    // Prune older snapshots for THIS gym only (strictly keep newest MAX_BACKUPS_PER_GYM)
+    const files = await listGymBackupFiles(gymId);
+    let pruned = 0;
+    const toDelete = files.slice(MAX_BACKUPS_PER_GYM);
+    for (const f of toDelete) {
+      const delRes = await ghBackupRequest(`backups/${encodeURIComponent(gymId)}/${encodeURIComponent(f.filename)}`, {
+        method: 'DELETE',
+        body: {
+          message: `Prune old backup ${gymId}/${f.filename}`,
+          sha: f.sha,
+          branch: cfg.branch,
+        },
+      }).catch(() => null);
+      if (delRes?.ok) pruned += 1;
+    }
+
+    const backupCount = Math.min(files.length || 1, MAX_BACKUPS_PER_GYM);
+    await db.doc(`gyms/${gymId}`).update({
+      backupMeta: {
+        lastBackupAt: ts,
+        lastCheckedAt: ts,
+        lastHealthyCount: activeCount,
+        lastFileName: filename,
+        backupCount,
+        lastStatus: 'healthy',
+        lastError: null,
+        ...(prevMeta.lastRestoredAt ? { lastRestoredAt: prevMeta.lastRestoredAt } : {}),
+        ...(prevMeta.lastRestoredFile ? { lastRestoredFile: prevMeta.lastRestoredFile } : {}),
+      },
+    }).catch(() => {});
+
+    return { ok: true, filename, activeCount, pruned, backupCount };
+  }
+
+  app.post('/api/cron/backup', async (req, res) => {
+    const cronSecret = env.CRON_SECRET;
+    if (!cronSecret || !db) return res.status(503).json({ error: 'Cron not configured' });
+    const m = /^Bearer (.+)$/.exec(req.get('Authorization') || '');
+    if (!m || !safeEqualStringHash(m[1], cronSecret)) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    if (!getBackupGithubConfig()) {
+      return res.json({
+        ok: true,
+        storageConfigured: false,
+        gymsProcessed: 0,
+        backedUp: 0,
+        corruptionBlocked: 0,
+        errors: 0,
+      });
+    }
+
+    const summary = {
+      ok: true,
+      storageConfigured: true,
+      gymsProcessed: 0,
+      backedUp: 0,
+      corruptionBlocked: 0,
+      errors: 0,
+    };
+
+    try {
+      const gymsSnap = await db.collection('gyms').get();
+      for (const gDoc of gymsSnap.docs) {
+        summary.gymsProcessed += 1;
+        try {
+          const result = await runGymCsvBackup({ gymId: gDoc.id, gym: gDoc.data() || {} });
+          if (result.ok) summary.backedUp += 1;
+          else if (result.corruptionBlocked) summary.corruptionBlocked += 1;
+        } catch (err) {
+          summary.errors += 1;
+          console.warn(`[MSG Backup] Gym ${gDoc.id} failed:`, err?.message || err);
+        }
+      }
+      res.json(summary);
+    } catch (err) { handleErr(res, err, 'Backup cron failed'); }
+  });
+
+  app.get('/api/gym/:gymId/backups', requireAuth, limit('bkp-list', 20, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const { gymId } = req.params;
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(gymId || '')) return res.status(400).json({ error: 'Invalid gymId.' });
+      const gymSnap = await db.doc(`gyms/${gymId}`).get();
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found.' });
+      const gym = gymSnap.data() || {};
+      if (gym.ownerUid !== req.uid) return res.status(403).json({ error: 'Not the owner of this gym.' });
+
+      if (!getBackupGithubConfig()) {
+        return res.json({
+          ok: true,
+          storageConfigured: false,
+          backupMeta: gym.backupMeta || null,
+          backups: [],
+        });
+      }
+      const backups = await listGymBackupFiles(gymId);
+      res.json({
+        ok: true,
+        storageConfigured: true,
+        backupMeta: gym.backupMeta || null,
+        backups: backups.slice(0, MAX_BACKUPS_PER_GYM),
+      });
+    } catch (err) { handleErr(res, err, 'Failed to list backups'); }
+  });
+
+  app.post('/api/gym/:gymId/backups/run', requireAuth, limit('bkp-run', 5, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const { gymId } = req.params;
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(gymId || '')) return res.status(400).json({ error: 'Invalid gymId.' });
+      const gymSnap = await db.doc(`gyms/${gymId}`).get();
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found.' });
+      const gym = gymSnap.data() || {};
+      if (gym.ownerUid !== req.uid) return res.status(403).json({ error: 'Not the owner of this gym.' });
+
+      if (!getBackupGithubConfig()) {
+        return res.status(503).json({ error: 'Backup storage not configured on server (set BACKUP_GITHUB_REPO and BACKUP_GITHUB_TOKEN).' });
+      }
+      const result = await runGymCsvBackup({ gymId, gym, force: req.body?.force === true });
+      res.json(result);
+    } catch (err) { handleErr(res, err, 'Manual backup failed'); }
+  });
+
+  app.get('/api/gym/:gymId/backups/:filename/download', requireAuth, limit('bkp-dl', 20, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const { gymId, filename } = req.params;
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(gymId || '')) return res.status(400).json({ error: 'Invalid gymId.' });
+      if (!BACKUP_FILENAME_RE.test(filename || '')) return res.status(400).json({ error: 'Invalid backup filename.' });
+      const gymSnap = await db.doc(`gyms/${gymId}`).get();
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found.' });
+      if ((gymSnap.data() || {}).ownerUid !== req.uid) return res.status(403).json({ error: 'Not the owner of this gym.' });
+
+      const csv = await fetchGymBackupCsv(gymId, filename);
+      res.set('Content-Type', 'text/csv; charset=utf-8');
+      res.set('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(csv);
+    } catch (err) { handleErr(res, err, 'Backup download failed'); }
+  });
+
+  app.post('/api/gym/:gymId/backups/:filename/restore', requireAuth, limit('bkp-restore', 3, 60000), async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: 'Database not configured' });
+      const { gymId, filename } = req.params;
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(gymId || '')) return res.status(400).json({ error: 'Invalid gymId.' });
+      if (!BACKUP_FILENAME_RE.test(filename || '')) return res.status(400).json({ error: 'Invalid backup filename.' });
+      const gymSnap = await db.doc(`gyms/${gymId}`).get();
+      if (!gymSnap.exists) return res.status(404).json({ error: 'Gym not found.' });
+      const gym = gymSnap.data() || {};
+      if (gym.ownerUid !== req.uid) return res.status(403).json({ error: 'Not the owner of this gym.' });
+
+      const csvText = await fetchGymBackupCsv(gymId, filename);
+      const { rows } = parseCsvRows(csvText);
+      const membersSnap = await db.collection('members').where('gymId', '==', gymId).get();
+      const existingMembers = membersSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+      const ts = new Date(now());
+      let restored = 0;
+      let updated = 0;
+      let skipped = 0;
+
+      for (const row of rows) {
+        const cleanUid = unescapeFormulaPrefix(row['UID'] || '').trim();
+        const cleanCode = unescapeFormulaPrefix(row['Member ID'] || '').trim();
+        const cleanName = unescapeFormulaPrefix(row['Name'] || '').trim().slice(0, 100);
+        const cleanPhone = normalizePhone(unescapeFormulaPrefix(row['Phone'] || '')) || '';
+        const rawEmail = unescapeFormulaPrefix(row['Email'] || '').trim().toLowerCase();
+        const cleanEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) ? rawEmail : '';
+        const planName = unescapeFormulaPrefix(row['Plan'] || '').trim();
+        const planId = unescapeFormulaPrefix(row['Plan ID'] || '').trim();
+        const feeRaw = Number(unescapeFormulaPrefix(row['Fee (INR)'] || 0));
+        const fee = Number.isFinite(feeRaw) && feeRaw >= 0 ? feeRaw : 0;
+        const startStr = unescapeFormulaPrefix(row['Start Date'] || '').trim();
+        const endStr = unescapeFormulaPrefix(row['Expiry Date'] || '').trim();
+        const statusRaw = unescapeFormulaPrefix(row['Status'] || '').trim();
+        const optIn = parseBooleanOptIn(unescapeFormulaPrefix(row['WhatsApp Opt-In'] || ''), true);
+        const source = unescapeFormulaPrefix(row['Source'] || 'backup_restore').trim() || 'backup_restore';
+        const joinedStr = unescapeFormulaPrefix(row['Joined At'] || '').trim();
+
+        if (!cleanName && !cleanPhone && !cleanEmail && !cleanUid) {
+          skipped += 1;
+          continue;
+        }
+
+        const existing = existingMembers.find(m => {
+          if (cleanUid && m.uid === cleanUid) return true;
+          if (cleanPhone && normalizePhone(m.phone) === cleanPhone) return true;
+          if (cleanEmail && String(m.email || '').trim().toLowerCase() === cleanEmail) return true;
+          return false;
+        });
+
+        const startDate = startStr ? parseFlexibleDate(startStr, now()) : null;
+        const endDate = endStr ? parseFlexibleDate(endStr, now()) : null;
+        const joinedAt = joinedStr ? parseFlexibleDate(joinedStr, now()) : ts;
+        const membershipStatus = ['active', 'expired', 'pending_payment', 'suspended'].includes(statusRaw)
+          ? statusRaw
+          : (endDate && endDate.getTime() < now() ? 'expired' : 'active');
+
+        if (!existing || existing.status === 'deleted') {
+          const uid = cleanUid || `restored_${now()}_${crypto.randomBytes(3).toString('hex')}`;
+          const docId = existing?.id || `${gymId}_${uid}`;
+          const docData = {
+            uid,
+            gymId,
+            memberCode: cleanCode,
+            name: cleanName || 'Restored Member',
+            phone: cleanPhone,
+            email: cleanEmail,
+            role: 'member',
+            status: 'active',
+            membershipStatus,
+            membershipPlanId: planId,
+            membershipPlanName: planName,
+            membershipPlanPrice: fee,
+            ...(startDate ? { membershipStartDate: startDate } : {}),
+            ...(endDate ? { membershipEndDate: endDate } : {}),
+            whatsappOptIn: optIn,
+            source,
+            joinedAt,
+            restoredAt: ts,
+            restoredFrom: filename,
+          };
+          await db.doc(`members/${docId}`).set(docData, { merge: true });
+          if (existing) Object.assign(existing, docData);
+          else existingMembers.push({ id: docId, ...docData });
+          restored += 1;
+        } else {
+          const patch = {};
+          if (!existing.name && cleanName) patch.name = cleanName;
+          if (!existing.phone && cleanPhone) patch.phone = cleanPhone;
+          if (!existing.email && cleanEmail) patch.email = cleanEmail;
+          if (!existing.memberCode && cleanCode) patch.memberCode = cleanCode;
+          if (!existing.membershipEndDate && endDate) patch.membershipEndDate = endDate;
+          if (!existing.membershipPlanName && planName) patch.membershipPlanName = planName;
+          if (!existing.membershipPlanId && planId) patch.membershipPlanId = planId;
+          if (Object.keys(patch).length > 0) {
+            patch.restoredAt = ts;
+            patch.restoredFrom = filename;
+            await db.doc(`members/${existing.id}`).update(patch);
+            Object.assign(existing, patch);
+            updated += 1;
+          } else {
+            skipped += 1;
+          }
+        }
+      }
+
+      const prevMeta = gym.backupMeta || {};
+      await db.doc(`gyms/${gymId}`).update({
+        backupMeta: {
+          ...prevMeta,
+          lastRestoredAt: ts,
+          lastRestoredFile: filename,
+        },
+      }).catch(() => {});
+
+      res.json({ ok: true, restored, updated, skipped, totalRows: rows.length });
+    } catch (err) { handleErr(res, err, 'Backup restore failed'); }
+  });
+
   return app;
 }
 

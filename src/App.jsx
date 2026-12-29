@@ -78,7 +78,26 @@ import TrainerView      from './owner/TrainerView.jsx';
 // ── Member App (static — no lazy-load/dynamic fetch issues in Capacitor)
 import MemberApp from './MemberApp.jsx';
 import WalkInJoinPage from './public/WalkInJoinPage.jsx';
+import StartOnboardingPage, { NFC_START_STORAGE_KEY } from './public/StartOnboardingPage.jsx';
 import { Spinner, Skeleton } from './shared/primitives.jsx';
+
+function getPendingNfcStart() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(NFC_START_STORAGE_KEY) || window.localStorage.getItem(NFC_START_STORAGE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    const maxAgeMs = 2 * 60 * 60 * 1000; // 2 hours
+    if (!data?.expectedGymCode || !data?.startedAt || (Date.now() - Number(data.startedAt)) > maxAgeMs) {
+      window.sessionStorage.removeItem(NFC_START_STORAGE_KEY);
+      window.localStorage.removeItem(NFC_START_STORAGE_KEY);
+      return null;
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Persistence helpers
@@ -144,6 +163,7 @@ export default function MSG() {
   const [resolutionError, setResolutionError] = useState(null);
   const [gymSubscriptionExpired, setGymSubscriptionExpired] = useState(false);
   const [showProfileSetup, setShowProfileSetup] = useState(false);
+  const [nfcBypassed, setNfcBypassed] = useState(false);
   const profileResolvingRef = useRef(false);
   const lastResolvedUidRef = useRef(null);
 
@@ -564,7 +584,8 @@ export default function MSG() {
 
         // Confirmed: user doc exists in Firestore, but definitely has no gym
         const activeBrand = getBrandConfig();
-        if (activeBrand.lockedGymCode && !activeBrand.isDemoPreview) {
+        const pendingNfcJoin = getPendingNfcStart();
+        if (activeBrand.lockedGymCode && !activeBrand.isDemoPreview && !pendingNfcJoin?.expectedGymCode) {
           try {
             const targetGym = await getGymByCode(activeBrand.lockedGymCode);
             if (targetGym?.id) {
@@ -665,7 +686,8 @@ export default function MSG() {
       // Automatically initialize new member profile & proceed directly to onboarding (or auto-join locked white-label gym)
       console.log(`[MSG Auth] Initializing new member profile for ${uid}`);
       const activeBrandNew = getBrandConfig();
-      if (activeBrandNew.lockedGymCode && !activeBrandNew.isDemoPreview) {
+      const pendingNfcNew = getPendingNfcStart();
+      if (activeBrandNew.lockedGymCode && !activeBrandNew.isDemoPreview && !pendingNfcNew?.expectedGymCode) {
         try {
           const targetGym = await getGymByCode(activeBrandNew.lockedGymCode);
           if (targetGym?.id) {
@@ -917,6 +939,19 @@ export default function MSG() {
     return <WalkInJoinPage code={walkInMatch[1].toUpperCase()} />;
   }
 
+  // 0b. Public NFC / QR tap-to-join onboarding route (/start/:gymCode)
+  const startMatch = typeof window !== 'undefined'
+    ? window.location.pathname.match(/^\/start\/([A-Za-z0-9]{4,12})\/?$/)
+    : null;
+  if (startMatch && !nfcBypassed) {
+    return (
+      <StartOnboardingPage
+        code={startMatch[1].toUpperCase()}
+        onContinue={() => setNfcBypassed(true)}
+      />
+    );
+  }
+
   // 1. Loading / verifying profile
   if (authStatus === 'initializing' || authStatus === 'resolving_profile') {
     return fullPageLoader;
@@ -1038,12 +1073,15 @@ export default function MSG() {
   );
 
   // 6. Confirmed needs onboarding
+  const pendingNfc = getPendingNfcStart();
   if (authStatus === 'needs_onboarding' || !gymId) return (
     <GymOnboarding
       user={user}
       onGymJoined={handleGymJoined}
       darkMode={darkMode}
       onBackToLogin={handleLogout}
+      expectedGymCode={pendingNfc?.expectedGymCode || ''}
+      expectedGymName={pendingNfc?.gymName || ''}
     />
   );
 

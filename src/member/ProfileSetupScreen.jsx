@@ -17,7 +17,7 @@ import { sanitizeString, validateNumber } from '../shared/security.js';
 // ─── Profile Setup Screen (shown once after first signup) ─────────────────────
 export default function ProfileSetupScreen({ user, onComplete }) {
   const [form, setForm] = useState({
-    name: user?.name || '', age: '', gender: '', height: '', currentWeight: '', targetWeight: '',
+    name: user?.name || '', phone: '', whatsappOptIn: true, age: '', gender: '', height: '', currentWeight: '', targetWeight: '',
     goal: 'Build Strength', activity: 'Moderately Active', diet: 'Flexible', city: '',
   });
   const [step, setStep] = useState(0);
@@ -28,6 +28,7 @@ export default function ProfileSetupScreen({ user, onComplete }) {
       title: 'Who Are You?', sub: 'Let\'s personalise your experience from day one.',
       fields: [
         { l: 'Display Name', k: 'name', p: 'What should we call you?', type: 'text' },
+        { l: 'WhatsApp / Phone Number', k: 'phone', p: 'e.g. 9876543210', type: 'tel' },
         { l: 'Age', k: 'age', p: 'e.g. 22', type: 'number' },
         { l: 'City / Location', k: 'city', p: 'e.g. Mumbai', type: 'text' },
       ],
@@ -61,7 +62,8 @@ export default function ProfileSetupScreen({ user, onComplete }) {
       : form.gender && form.goal;
 
   return (
-    <div style={{ position: 'fixed', inset: 0, background: C.bg, zIndex: 200, display: 'flex', flexDirection: 'column', maxWidth: 430, margin: '0 auto', padding: '0 24px', justifyContent: 'center' }}>
+    <div style={{ position: 'fixed', inset: 0, background: C.bg, zIndex: 200, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '0 24px', overflowY: 'auto' }}>
+      <div style={{ width: '100%', maxWidth: 460, padding: '24px 0' }}>
       {/* Progress */}
       <div style={{ display: 'flex', gap: 5, marginBottom: 28 }}>
         {allSteps.map((_, i) => (
@@ -78,12 +80,24 @@ export default function ProfileSetupScreen({ user, onComplete }) {
       {cur.fields?.map(f => (
         <div key={f.k} style={{ marginBottom: 14 }}>
           <div style={{ color: C.sub, fontSize: 11, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase', marginBottom: 7 }}>{f.l}</div>
-          <input type={f.type} value={form[f.k]} onChange={e => sp(f.k, e.target.value)} placeholder={f.p}
+          <input type={f.type} value={form[f.k]} onChange={e => sp(f.k, f.k === 'phone' ? e.target.value.replace(/[^0-9]/g, '').slice(0, 15) : e.target.value)} placeholder={f.p}
             style={{ width: '100%', boxSizing: 'border-box', background: C.s2, border: `1px solid ${C.border}`, borderRadius: 14, padding: '14px 16px', color: C.text, fontSize: 15, fontFamily: fn, outline: 'none', transition: 'border 0.2s' }}
             onFocus={e => e.target.style.borderColor = C.accent} onBlur={e => e.target.style.borderColor = C.border}
           />
         </div>
       ))}
+
+      {step === 0 && (
+        <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, marginBottom: 16, cursor: 'pointer', fontSize: 12, color: C.sub, lineHeight: 1.45 }}>
+          <input
+            type="checkbox"
+            checked={Boolean(form.whatsappOptIn)}
+            onChange={e => sp('whatsappOptIn', e.target.checked)}
+            style={{ marginTop: 2, accentColor: C.accent, width: 16, height: 16, flexShrink: 0 }}
+          />
+          <span>Receive membership renewal reminders on WhatsApp (Reply STOP to opt out)</span>
+        </label>
+      )}
 
       {cur.sels?.map(s => (
         <div key={s.k} style={{ marginBottom: 16 }}>
@@ -110,13 +124,15 @@ export default function ProfileSetupScreen({ user, onComplete }) {
             const safeForm = {
               ...form,
               name: sanitizeString(form.name, 100),
+              phone: String(form.phone || '').replace(/\D/g, '').slice(0, 15),
+              whatsappOptIn: Boolean(form.whatsappOptIn),
               city: sanitizeString(form.city, 100),
               age: validateNumber(form.age, 10, 120, 20),
               height: validateNumber(form.height, 50, 300, 170),
               currentWeight: validateNumber(form.currentWeight, 20, 500, 70),
               targetWeight: validateNumber(form.targetWeight, 20, 500, 70),
             };
-            onComplete({ ...user, name: safeForm.name || user?.name, profile: safeForm });
+            onComplete({ ...user, name: safeForm.name || user?.name, phone: safeForm.phone, profile: safeForm });
           } else setStep(s => s + 1);
         }} disabled={!canNext} style={{
           flex: 2, padding: '14px', background: canNext ? C.accent : C.s4, color: canNext ? '#111' : C.muted,
@@ -127,9 +143,10 @@ export default function ProfileSetupScreen({ user, onComplete }) {
         </button>
       </div>
 
-      <button onClick={() => onComplete(user)} style={{ marginTop: 16, background: 'none', border: 'none', color: C.muted, fontSize: 12, cursor: 'pointer', fontFamily: fn }}>
+      <button onClick={() => onComplete(user)} style={{ marginTop: 16, background: 'none', border: 'none', color: C.muted, fontSize: 12, cursor: 'pointer', fontFamily: fn, width: '100%' }}>
         Fill this in later
       </button>
+      </div>
     </div>
   );
 }

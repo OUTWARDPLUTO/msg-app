@@ -52,11 +52,12 @@ function injectOnboardingCSS() {
   document.head.appendChild(s);
 }
 
-export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLogin }) {
+export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLogin, expectedGymCode = '', expectedGymName = '' }) {
   injectOnboardingCSS();
   const isDesktop = useIsDesktop();
+  const cleanExpectedCode = String(expectedGymCode || '').trim().toUpperCase();
 
-  const [screen, setScreen]     = useState('choice');
+  const [screen, setScreen]     = useState(() => (cleanExpectedCode ? 'verify_nfc' : 'choice'));
   const [gymCode, setGymCode]   = useState('');
   const [gymName, setGymName]   = useState('');
   const [error, setError]       = useState('');
@@ -82,7 +83,7 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
         return true;
       }
       // 2. If on sub-screens (join, create, trainer), return to choice
-      if (screen === 'join' || screen === 'create' || screen === 'trainer') {
+      if (screen === 'join' || screen === 'create' || screen === 'trainer' || screen === 'verify_nfc') {
         setScreen('choice');
         setError('');
         return true;
@@ -732,6 +733,112 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
       </div>
     </>
   );
+
+  const clearPendingNfc = () => {
+    try { sessionStorage.removeItem('msg_nfc_start'); } catch {}
+    try { localStorage.removeItem('msg_nfc_start'); } catch {}
+  };
+
+  // ── NFC Double-Auth Gym Code Verification ──────────────────────────────────
+  if (screen === 'verify_nfc') {
+    const verifyAndJoin = () => {
+      const entered = gymCode.trim().toUpperCase();
+      if (entered.length !== 6) {
+        setError('Please enter the 6-character gym code.');
+        return;
+      }
+      if (cleanExpectedCode && entered !== cleanExpectedCode) {
+        setError("Code does not match this gym's reception code. Double-check the code displayed at the desk.");
+        return;
+      }
+      clearPendingNfc();
+      handleJoin(entered, 'member');
+    };
+
+    return wrap(
+      <>
+        <div className="ob-card" style={{ textAlign: 'center', marginBottom: 22 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 58, height: 58, borderRadius: 16, background: `${C.accent}1E`, border: `1px solid ${C.accent}44`, marginBottom: 14 }}>
+            <ShieldLockIcon size={28} color={C.accent} />
+          </div>
+          <div style={{ fontFamily: fn, fontSize: 22, fontWeight: 800, color: C.text, letterSpacing: '-0.02em', marginBottom: 6 }}>
+            Double-Auth Verification
+          </div>
+          <div style={{ color: C.sub, fontSize: 13.5, lineHeight: 1.55 }}>
+            Enter the 6-character gym code displayed at <strong style={{ color: C.text }}>{expectedGymName || 'your gym'}</strong> reception to confirm your membership.
+          </div>
+        </div>
+
+        <div className="ob-card-2" style={{ background: C.s2, border: `1px solid ${C.border}`, borderRadius: 20, padding: '20px 18px', marginBottom: 16 }}>
+          <input
+            value={gymCode}
+            onChange={(e) => { setGymCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6)); setError(''); }}
+            onKeyDown={(e) => e.key === 'Enter' && verifyAndJoin()}
+            placeholder="A1B2C3"
+            maxLength={6}
+            style={{
+              width: '100%', boxSizing: 'border-box', background: C.bg,
+              border: `1.5px solid ${error ? C.red : C.border}`, borderRadius: 14,
+              padding: '16px', color: C.accent, fontFamily: fn, fontWeight: 800,
+              fontSize: 28, letterSpacing: '0.35em', textAlign: 'center', outline: 'none',
+              marginBottom: 14,
+            }}
+          />
+          {errorBox}
+          <button
+            type="button"
+            onClick={verifyAndJoin}
+            className="ob-btn"
+            style={{
+              width: '100%', padding: '15px', borderRadius: 14, border: 'none',
+              background: C.accent, color: '#111', fontFamily: fn, fontWeight: 800,
+              fontSize: 15, cursor: 'pointer', boxShadow: C.accentShadow, marginBottom: 10,
+            }}
+          >
+            Verify &amp; Join Gym →
+          </button>
+          <button
+            type="button"
+            onClick={startScanner}
+            style={{
+              width: '100%', padding: '12px', borderRadius: 12,
+              background: C.bg, border: `1px solid ${C.border}`, color: C.text,
+              fontFamily: fn, fontWeight: 700, fontSize: 13, cursor: 'pointer',
+              display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8,
+            }}
+          >
+            <CameraIcon size={16} color={C.accent} />
+            Scan Reception QR Instead
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => { clearPendingNfc(); setError(''); setScreen('choice'); }}
+          style={{
+            background: 'none', border: 'none', color: C.muted,
+            fontFamily: fn, fontSize: 12.5, cursor: 'pointer', textAlign: 'center', width: '100%',
+          }}
+        >
+          Joining a different gym?
+        </button>
+
+        {showScanner && (
+          <div style={{
+            position: 'fixed', inset: 0, zIndex: 9999, background: '#000',
+            display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 20,
+          }}>
+            <video ref={videoRef} style={{ width: '100%', maxWidth: 360, borderRadius: 18, border: `2px solid ${C.accent}` }} />
+            <canvas ref={canvasRef} style={{ display: 'none' }} />
+            {scannerError && <div style={{ color: C.red, fontSize: 13, marginTop: 12, textAlign: 'center' }}>{scannerError}</div>}
+            <button onClick={closeScanner} style={{ marginTop: 20, padding: '12px 24px', borderRadius: 12, background: C.s2, color: C.text, border: `1px solid ${C.border}`, fontFamily: fn, fontWeight: 700, cursor: 'pointer' }}>
+              Close Scanner
+            </button>
+          </div>
+        )}
+      </>
+    );
+  }
 
   // ── Choice Screen ──────────────────────────────────────────────────────────
   if (screen === 'choice') return wrap(

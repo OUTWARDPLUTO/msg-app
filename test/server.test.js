@@ -1310,3 +1310,191 @@ test('WhatsApp STOP/START updates opt-in and cron skips opted-out WhatsApp while
     assert.ok(waCalls.some(w => w.to === '919911223344' && w.text.body.toLowerCase().includes('re-enabled')));
   });
 });
+
+test('POST /api/cron/backup stores separate folders per gym and prunes each gym to max 5 files', async () => {
+  nowMs = Date.parse('2026-12-29T12:00:00Z');
+  const GYM_2 = 'gymBeta9876543210';
+  await db.doc(`gyms/${GYM_ID}`).set({ name: 'Alpha Gym', ownerUid: OWNER_UID, plan: 'monthly' });
+  await db.doc(`gyms/${GYM_2}`).set({ name: 'Beta Gym', ownerUid: OWNER_UID, plan: 'monthly' });
+  await db.doc(`members/${GYM_ID}_m1`).set({ uid: 'm1', gymId: GYM_ID, name: 'A1', phone: '919876500001', status: 'active' });
+  await db.doc(`members/${GYM_2}_b1`).set({ uid: 'b1', gymId: GYM_2, name: 'B1', phone: '919876500002', status: 'active' });
+
+  // Fake GitHub Contents API store
+  const ghFiles = new Map();
+  // Seed 5 older backups for GYM_ID so adding a 6th triggers pruning to 5
+  for (let i = 1; i <= 5; i++) {
+    ghFiles.set(`backups/${GYM_ID}/backup-2026-12-01_0${i}-00-00.csv`, {
+      name: `backup-2026-12-01_0${i}-00-00.csv`,
+      sha: `sha_a_${i}`,
+      content: Buffer.from('Name\nOld', 'utf8').toString('base64'),
+    });
+  }
+
+  const fetchFn = async (url, opts = {}) => {
+    const method = (opts.method || 'GET').toUpperCase();
+    const m = /\/contents\/([^?]+)/.exec(url);
+    const rel = m ? decodeURIComponent(m[1]) : '';
+    if (method === 'GET') {
+      if (ghFiles.has(rel)) {
+        const f = ghFiles.get(rel);
+        return { ok: true, status: 200, json: async () => ({ type: 'file', name: f.name, sha: f.sha, content: f.content }) };
+      }
+      const prefix = rel + '/';
+      const items = [];
+      for (const [k, v] of ghFiles.entries()) {
+        if (k.startsWith(prefix) && !k.slice(prefix.length).includes('/')) {
+          items.push({ type: 'file', name: v.name, sha: v.sha, size: Buffer.from(v.content, 'base64').length, path: k });
+        }
+      }
+      if (!items.length) return { ok: false, status: 404, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => items };
+    }
+    if (method === 'PUT') {
+      const body = JSON.parse(opts.body);
+      const name = rel.split('/').pop();
+      ghFiles.set(rel, { name, sha: `sha_${Math.random().toString(36).slice(2)}`, content: body.content });
+      return { ok: true, status: 201, json: async () => ({}) };
+    }
+    if (method === 'DELETE') {
+      ghFiles.delete(rel);
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    return { ok: false, status: 400, json: async () => ({}) };
+  };
+
+  await withServer(defaultDeps({
+    fetchFn,
+    env: { ...defaultDeps().env, CRON_SECRET: 'cron_s', BACKUP_GITHUB_REPO: 'owner/msg-backups', BACKUP_GITHUB_TOKEN: 'ghp_test' },
+  }), async (base) => {
+    const r = await fetch(`${base}/api/cron/backup`, { method: 'POST', headers: { Authorization: 'Bearer cron_s' } });
+    assert.equal(r.status, 200);
+    const d = await r.json();
+    assert.equal(d.ok, true);
+    assert.equal(d.storageConfigured, true);
+    assert.equal(d.gymsProcessed, 2);
+    assert.equal(d.backedUp, 2);
+    assert.equal(d.errors, 0);
+
+    const alphaFiles = [...ghFiles.keys()].filter(k => k.startsWith(`backups/${GYM_ID}/`));
+    const betaFiles = [...ghFiles.keys()].filter(k => k.startsWith(`backups/${GYM_2}/`));
+    assert.equal(alphaFiles.length, 5, 'Alpha gym should be pruned strictly to 5 backups');
+    assert.equal(betaFiles.length, 1, 'Beta gym should have its own separate backup folder');
+    assert.ok(!ghFiles.has(`backups/${GYM_ID}/backup-2026-12-01_01-00-00.csv`), 'Oldest Alpha backup should be pruned');
+  });
+});
+
+test('Anti-corruption guard blocks overwriting healthy backups on sudden member drop and alerts owner', async () => {
+  await db.doc(`gyms/${GYM_ID}`).set({
+    name: 'Shield Gym', ownerUid: OWNER_UID, plan: 'monthly',
+    settings: { ownerWhatsAppPhone: '919876543210' },
+    backupMeta: { lastHealthyCount: 4, lastStatus: 'healthy', lastFileName: 'backup-2026-12-01_01-00-00.csv' },
+  });
+  await db.doc(`users/${OWNER_UID}/devices/d1`).set({ fcmToken: 'tok_owner', notificationsEnabled: true, installationId: 'd1' });
+  // Simulate crash/corruption: only 1 of 4 members remains!
+  await db.doc(`members/${GYM_ID}_only1`).set({ uid: 'only1', gymId: GYM_ID, name: 'Survivor', phone: '919876500009', status: 'active' });
+
+  let putCalls = 0;
+  const waCalls = [];
+  const pushes = [];
+  const fetchFn = async (url, opts = {}) => {
+    if (url.includes('graph.facebook.com')) {
+      waCalls.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({}) };
+    }
+    if ((opts.method || 'GET').toUpperCase() === 'PUT') putCalls += 1;
+    return { ok: true, status: 200, json: async () => [] };
+  };
+  const fakeMessaging = { async send(m) { pushes.push(m); return 'ok'; } };
+
+  await withServer(defaultDeps({
+    messaging: fakeMessaging,
+    fetchFn,
+    env: {
+      ...defaultDeps().env,
+      CRON_SECRET: 'cron_s',
+      BACKUP_GITHUB_REPO: 'owner/msg-backups',
+      BACKUP_GITHUB_TOKEN: 'ghp_test',
+      WA_PHONE_NUMBER_ID: '12345',
+      WA_ACCESS_TOKEN: 'wa_tok',
+    },
+  }), async (base) => {
+    const r = await fetch(`${base}/api/cron/backup`, { method: 'POST', headers: { Authorization: 'Bearer cron_s' } });
+    assert.equal(r.status, 200);
+    const d = await r.json();
+    assert.equal(d.corruptionBlocked, 1);
+    assert.equal(d.backedUp, 0);
+    assert.equal(putCalls, 0, 'Must NOT upload corrupted snapshot');
+
+    const gymAfter = (await db.doc(`gyms/${GYM_ID}`).get()).data();
+    assert.equal(gymAfter.backupMeta.lastStatus, 'corruption_blocked');
+    assert.equal(pushes.length, 1);
+    assert.ok(waCalls.some(w => w.to === '919876543210' && w.text.body.includes('Backup Guard')));
+  });
+});
+
+test('Owner backup list, download (path traversal safe), and restore endpoints work cleanly', async () => {
+  await db.doc(`gyms/${GYM_ID}`).set({ name: 'Recover Gym', ownerUid: OWNER_UID, plan: 'monthly' });
+  await db.doc(`members/${GYM_ID}_keep`).set({
+    uid: 'keep', gymId: GYM_ID, memberCode: 'REC-001', name: 'Existing Active', phone: '919876500111',
+    status: 'active', membershipStatus: 'active', membershipPlanName: 'Monthly',
+  });
+  await db.doc(`members/${GYM_ID}_lost`).set({
+    uid: 'lost', gymId: GYM_ID, memberCode: 'REC-002', name: 'Deleted By Accident', phone: '919876500222',
+    status: 'deleted',
+  });
+
+  const backupName = 'backup-2026-12-29_10-00-00.csv';
+  const backupCsv = [
+    'Member ID,Name,Phone,Email,Plan,Plan ID,Fee (INR),Start Date,Expiry Date,Days Left,Status,WhatsApp Opt-In,Source,Joined At,UID',
+    'REC-001,Existing Active,919876500111,keep@test.com,Monthly,plan_m,1500,2026-12-01,2026-12-31,2,active,Yes,app,2026-12-01,keep',
+    "REC-002,'=Deleted By Accident,919876500222,lost@test.com,Monthly,plan_m,1500,2026-12-01,2026-12-31,2,active,Yes,app,2026-12-01,lost",
+    'REC-003,Brand New Missing,919876500333,new@test.com,Monthly,plan_m,1500,2026-12-01,2026-12-31,2,active,No,google_form,2026-12-01,missing1',
+  ].join('\r\n');
+
+  const fetchFn = async (url) => {
+    if (url.includes(backupName)) {
+      return { ok: true, status: 200, json: async () => ({ type: 'file', name: backupName, sha: 'sha1', content: Buffer.from(backupCsv, 'utf8').toString('base64') }) };
+    }
+    return {
+      ok: true, status: 200,
+      json: async () => [{ type: 'file', name: backupName, sha: 'sha1', size: backupCsv.length, path: `backups/${GYM_ID}/${backupName}` }],
+    };
+  };
+
+  await withServer(defaultDeps({
+    fetchFn,
+    env: { ...defaultDeps().env, BACKUP_GITHUB_REPO: 'owner/msg-backups', BACKUP_GITHUB_TOKEN: 'ghp_test' },
+  }), async (base) => {
+    // Non-owner blocked
+    assert.equal((await fetch(`${base}/api/gym/${GYM_ID}/backups`, { headers: { Authorization: 'Bearer other-token' } })).status, 403);
+    assert.equal((await fetch(`${base}/api/gym/${GYM_ID}/backups/${backupName}/download`, { headers: { Authorization: 'Bearer other-token' } })).status, 403);
+
+    // Path traversal / invalid filename blocked
+    assert.equal((await fetch(`${base}/api/gym/${GYM_ID}/backups/evil.csv/download`, { headers: { Authorization: 'Bearer owner-token' } })).status, 400);
+
+    // Owner list
+    const rList = await fetch(`${base}/api/gym/${GYM_ID}/backups`, { headers: { Authorization: 'Bearer owner-token' } });
+    assert.equal(rList.status, 200);
+    const listData = await rList.json();
+    assert.equal(listData.backups.length, 1);
+
+    // Owner download
+    const rDl = await fetch(`${base}/api/gym/${GYM_ID}/backups/${backupName}/download`, { headers: { Authorization: 'Bearer owner-token' } });
+    assert.equal(rDl.status, 200);
+    assert.match(rDl.headers.get('content-type') || '', /text\/csv/i);
+    assert.ok((await rDl.text()).includes('REC-003'));
+
+    // Owner restore
+    const rRes = await fetch(`${base}/api/gym/${GYM_ID}/backups/${backupName}/restore`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-token' },
+    });
+    assert.equal(rRes.status, 200);
+    const resData = await rRes.json();
+    assert.equal(resData.restored, 2); // lost + missing1
+    assert.equal(resData.updated, 1); // keep gets missing email/dates filled without clobbering
+    assert.equal((await db.doc(`members/${GYM_ID}_lost`).get()).data().status, 'active');
+    assert.equal((await db.doc(`members/${GYM_ID}_lost`).get()).data().name, '=Deleted By Accident');
+    assert.equal((await db.doc(`members/${GYM_ID}_missing1`).get()).data().whatsappOptIn, false);
+  });
+});

@@ -58,7 +58,141 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   const [brandLogoUrl, setBrandLogoUrl] = useState('');
   const [copiedPreviewLink, setCopiedPreviewLink] = useState(false);
 
+  // NFC Onboarding & Automated 30-Min Backup states
+  const [copiedNfcLink, setCopiedNfcLink] = useState(false);
+  const [showNfcPrint, setShowNfcPrint] = useState(false);
+  const [nfcMsg, setNfcMsg] = useState(null);
+  const [backupState, setBackupState] = useState({
+    loading: true,
+    storageConfigured: true,
+    backupMeta: null,
+    backups: [],
+    error: '',
+  });
+  const [runningBackup, setRunningBackup] = useState(false);
+  const [restoringFile, setRestoringFile] = useState('');
+  const [confirmRestoreFile, setConfirmRestoreFile] = useState('');
+  const [backupToast, setBackupToast] = useState(null);
+
   const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+
+  const loadBackups = async () => {
+    if (!gymId) return;
+    setBackupState(prev => ({ ...prev, loading: true, error: '' }));
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in again.');
+      const res = await fetch(`${API_URL}/api/gym/${gymId}/backups`, {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not load backups.');
+      setBackupState({
+        loading: false,
+        storageConfigured: data.storageConfigured !== false,
+        backupMeta: data.backupMeta || null,
+        backups: Array.isArray(data.backups) ? data.backups : [],
+        error: '',
+      });
+    } catch (err) {
+      setBackupState(prev => ({ ...prev, loading: false, error: err?.message || 'Failed to load backups.' }));
+    }
+  };
+
+  const handleRunBackupNow = async () => {
+    if (runningBackup) return;
+    setRunningBackup(true);
+    setBackupToast(null);
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in again.');
+      const res = await fetch(`${API_URL}/api/gym/${gymId}/backups/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Backup failed.');
+      if (data.corruptionBlocked) {
+        setBackupToast({ ok: false, text: data.error || 'Corruption Guard blocked this backup to protect existing snapshots.' });
+      } else {
+        setBackupToast({ ok: true, text: `Backup saved (${data.activeCount || 0} members). Keeping newest 5 snapshots.` });
+      }
+      await loadBackups();
+    } catch (err) {
+      setBackupToast({ ok: false, text: err?.message || 'Backup failed.' });
+    }
+    setRunningBackup(false);
+  };
+
+  const handleDownloadBackup = async (filename) => {
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in again.');
+      const res = await fetch(`${API_URL}/api/gym/${gymId}/backups/${encodeURIComponent(filename)}/download`, {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || 'Download failed.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setBackupToast({ ok: false, text: err?.message || 'Download failed.' });
+    }
+  };
+
+  const handleRestoreBackup = async (filename) => {
+    if (confirmRestoreFile !== filename) {
+      setConfirmRestoreFile(filename);
+      return;
+    }
+    setConfirmRestoreFile('');
+    setRestoringFile(filename);
+    setBackupToast(null);
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error('Please sign in again.');
+      const res = await fetch(`${API_URL}/api/gym/${gymId}/backups/${encodeURIComponent(filename)}/restore`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Restore failed.');
+      setBackupToast({
+        ok: true,
+        text: `Restore complete: ${data.restored || 0} restored, ${data.updated || 0} updated, ${data.skipped || 0} unchanged.`,
+      });
+      await loadBackups();
+    } catch (err) {
+      setBackupToast({ ok: false, text: err?.message || 'Restore failed.' });
+    }
+    setRestoringFile('');
+  };
+
+  const handleWriteNfcTag = async (startUrl) => {
+    setNfcMsg(null);
+    if (typeof window === 'undefined' || !('NDEFReader' in window)) {
+      setNfcMsg({ ok: false, text: 'Web NFC is available on Android Chrome. On iPhone/Desktop, copy the link above and write it with the free NFC Tools app.' });
+      return;
+    }
+    try {
+      const ndef = new window.NDEFReader();
+      setNfcMsg({ ok: true, text: 'Hold an NFC sticker near the back of your phone…' });
+      await ndef.write({ records: [{ recordType: 'url', data: startUrl }] });
+      setNfcMsg({ ok: true, text: 'NFC Tag programmed successfully!' });
+    } catch (err) {
+      setNfcMsg({ ok: false, text: err?.message || 'Could not write NFC tag. Make sure NFC is enabled.' });
+    }
+  };
 
   const generateWebhookSecret = () => {
     const arr = new Uint8Array(12);
@@ -322,6 +456,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   useEffect(() => {
     if (gymId) {
       loadSettings();
+      loadBackups();
     }
   }, [gymId]);
 
@@ -344,7 +479,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           <div style={{ fontFamily: fb, fontSize: 20, fontWeight: 700, color: C.text }}>Settings</div>
         </div>
         {isDesktop && (
-          <button onClick={handleSave} disabled={loading} style={{
+        <button onClick={handleSave} disabled={loading} style={{
             padding: '10px 20px', background: saved ? C.green : C.accent,
             border: 'none', borderRadius: 12, color: '#111', fontFamily: fb, fontWeight: 800,
             fontSize: 13, cursor: loading ? 'wait' : 'pointer', transition: 'all 0.25s',
@@ -939,6 +1074,223 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           )}
         </div>
 
+        {/* NFC Tap & Member Onboarding QR Card */}
+        {code && code !== '—' && (() => {
+          const origin = typeof window !== 'undefined' && window.location.origin.startsWith('http')
+            ? window.location.origin
+            : 'https://msg-app-mu.vercel.app';
+          const startUrl = `${origin}/start/${code}`;
+          const supportsWebNfc = typeof window !== 'undefined' && ('NDEFReader' in window);
+          return (
+            <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '20px', marginBottom: 20 }}>
+              <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 12 }}>
+                NFC Tap &amp; Member Onboarding QR
+              </div>
+              <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, lineHeight: 1.5, marginBottom: 14 }}>
+                New members tap this NFC tag or scan the QR → Add app to Home Screen (Android/iOS) → Sign In → Double-auth Gym Code → Member Dashboard ready.
+              </div>
+              <div style={{ background: C.bg, borderRadius: 14, padding: 16, textAlign: 'center', border: `1px solid ${C.border}`, marginBottom: 12 }}>
+                <div style={{ background: '#fff', padding: 10, borderRadius: 12, display: 'inline-block', marginBottom: 10 }}>
+                  <img
+                    src={`https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(startUrl)}`}
+                    alt="NFC Onboarding QR"
+                    style={{ width: 136, height: 136, display: 'block' }}
+                  />
+                </div>
+                <div style={{ fontSize: 11, color: C.muted, wordBreak: 'break-all', marginBottom: 12 }}>{startUrl}</div>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(startUrl).catch(() => {});
+                      setCopiedNfcLink(true);
+                      setTimeout(() => setCopiedNfcLink(false), 2000);
+                    }}
+                    style={{ flex: 1, padding: '10px', borderRadius: 10, background: C.s2, border: `1px solid ${C.border}`, color: copiedNfcLink ? C.green : C.text, fontFamily: fb, fontWeight: 600, fontSize: 12, cursor: 'pointer' }}
+                  >
+                    {copiedNfcLink ? 'Link Copied!' : 'Copy NFC Link'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowNfcPrint(true)}
+                    style={{ flex: 1, padding: '10px', borderRadius: 10, background: C.accent, border: 'none', color: '#111', fontFamily: fb, fontWeight: 700, fontSize: 12, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                  >
+                    <PrinterIcon size={14} color="#111" />
+                    Print Poster
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleWriteNfcTag(startUrl)}
+                  style={{ width: '100%', padding: '10px', borderRadius: 10, background: C.bg, border: `1px solid ${C.accent}55`, color: C.accent, fontFamily: fb, fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
+                >
+                  Write to NFC Tag
+                </button>
+                {!supportsWebNfc && (
+                  <div style={{ fontSize: 11, color: C.muted, fontFamily: fn, marginTop: 8, lineHeight: 1.45 }}>
+                    Copy the NFC link above and write it to any NTAG213 sticker using the free <strong>NFC Tools</strong> app (iOS/Android).
+                  </div>
+                )}
+              </div>
+              {nfcMsg && (
+                <div style={{
+                  fontSize: 12, fontFamily: fn, padding: '9px 12px', borderRadius: 10,
+                  background: (nfcMsg.ok ? C.green : C.orange) + '1A',
+                  color: nfcMsg.ok ? C.green : C.orange,
+                  border: `1px solid ${(nfcMsg.ok ? C.green : C.orange)}44`,
+                }}>
+                  {nfcMsg.text}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Automated 30-Min Backups & Disaster Recovery Card */}
+        {(() => {
+          const meta = backupState.backupMeta;
+          const isBlocked = meta?.lastStatus === 'corruption_blocked';
+          const isHealthy = meta?.lastStatus === 'healthy' && backupState.storageConfigured;
+          const badgeLabel = !backupState.storageConfigured
+            ? 'Storage Setup Needed'
+            : isBlocked
+            ? 'Corruption Guard Triggered'
+            : isHealthy
+            ? 'Healthy (Max 5 Rolling)'
+            : 'Ready';
+          const badgeColor = !backupState.storageConfigured ? C.orange : isBlocked ? C.red : isHealthy ? C.green : C.sub;
+          const lastAt = meta?.lastBackupAt?.toDate ? meta.lastBackupAt.toDate() : (meta?.lastBackupAt ? new Date(meta.lastBackupAt) : null);
+
+          return (
+            <div style={{ background: C.s1, border: `1px solid ${isBlocked ? C.red + '66' : C.border}`, borderRadius: 16, padding: '20px', marginBottom: 20 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+                <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  Automated 30-Min Backups
+                </div>
+                <span style={{
+                  fontSize: 10.5, padding: '4px 10px', borderRadius: 99, fontFamily: fb, fontWeight: 700,
+                  background: badgeColor + '20', color: badgeColor, border: `1px solid ${badgeColor}44`,
+                }}>
+                  {badgeLabel}
+                </span>
+              </div>
+
+              {!backupState.storageConfigured && (
+                <div style={{ fontSize: 12, color: C.orange, background: C.orange + '14', border: `1px solid ${C.orange}44`, borderRadius: 10, padding: '10px 12px', marginBottom: 12, lineHeight: 1.5, fontFamily: fn }}>
+                  Set <strong>BACKUP_GITHUB_REPO</strong> and <strong>BACKUP_GITHUB_TOKEN</strong> in Render env vars to activate automatic off-site 30-min backups (keeps newest 5 CSVs per gym).
+                </div>
+              )}
+
+              {isBlocked && meta?.lastError && (
+                <div style={{ fontSize: 12, color: C.red, background: C.red + '14', border: `1px solid ${C.red}44`, borderRadius: 10, padding: '10px 12px', marginBottom: 12, lineHeight: 1.5, fontFamily: fn }}>
+                  {meta.lastError}
+                </div>
+              )}
+
+              <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, marginBottom: 12, lineHeight: 1.5 }}>
+                {lastAt && !Number.isNaN(lastAt.getTime())
+                  ? <>Last backup: <strong style={{ color: C.text }}>{lastAt.toLocaleString('en-IN')}</strong> · Protected members: <strong style={{ color: C.text }}>{meta?.lastHealthyCount ?? 0}</strong></>
+                  : 'Every gym gets its own isolated backup folder (max 5 rolling CSV snapshots).'}
+              </div>
+
+              <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+                <button
+                  type="button"
+                  onClick={handleRunBackupNow}
+                  disabled={runningBackup || !backupState.storageConfigured}
+                  style={{
+                    flex: 1, padding: '10px', borderRadius: 10, border: 'none',
+                    background: backupState.storageConfigured ? C.accent : C.s2,
+                    color: backupState.storageConfigured ? '#111' : C.muted,
+                    fontFamily: fb, fontWeight: 700, fontSize: 12,
+                    cursor: runningBackup || !backupState.storageConfigured ? 'not-allowed' : 'pointer',
+                  }}
+                >
+                  {runningBackup ? 'Backing up…' : 'Backup Now'}
+                </button>
+                <button
+                  type="button"
+                  onClick={loadBackups}
+                  disabled={backupState.loading}
+                  style={{
+                    padding: '10px 14px', borderRadius: 10, background: C.s2,
+                    border: `1px solid ${C.border}`, color: C.text,
+                    fontFamily: fb, fontWeight: 600, fontSize: 12, cursor: 'pointer',
+                  }}
+                >
+                  Refresh
+                </button>
+              </div>
+
+              {backupToast && (
+                <div style={{
+                  fontSize: 12, fontFamily: fn, padding: '9px 12px', borderRadius: 10, marginBottom: 12,
+                  background: (backupToast.ok ? C.green : C.red) + '1A',
+                  color: backupToast.ok ? C.green : C.red,
+                  border: `1px solid ${(backupToast.ok ? C.green : C.red)}44`,
+                }}>
+                  {backupToast.text}
+                </div>
+              )}
+
+              {backupState.error && (
+                <div style={{ fontSize: 12, color: C.red, fontFamily: fn, marginBottom: 8 }}>{backupState.error}</div>
+              )}
+
+              {backupState.loading ? (
+                <div style={{ fontSize: 12, color: C.muted, fontFamily: fn }}>Loading snapshots…</div>
+              ) : backupState.backups.length === 0 ? (
+                <div style={{ fontSize: 12, color: C.muted, fontFamily: fn, padding: '8px 0' }}>
+                  No backup snapshots stored yet for this gym.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {backupState.backups.map(b => {
+                    const isConfirming = confirmRestoreFile === b.filename;
+                    const isRestoring = restoringFile === b.filename;
+                    const kb = b.size ? `${Math.max(1, Math.round(b.size / 1024))} KB` : 'CSV';
+                    return (
+                      <div key={b.filename} style={{
+                        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
+                        padding: '10px 12px', borderRadius: 10, background: C.bg, border: `1px solid ${C.border}`,
+                      }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontSize: 11.5, fontFamily: fb, fontWeight: 700, color: C.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {b.filename}
+                          </div>
+                          <div style={{ fontSize: 10.5, color: C.sub, fontFamily: fn }}>{kb}</div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadBackup(b.filename)}
+                            style={{ padding: '6px 9px', borderRadius: 8, background: C.s2, border: `1px solid ${C.border}`, color: C.text, fontSize: 11, fontFamily: fb, fontWeight: 600, cursor: 'pointer' }}
+                          >
+                            Download
+                          </button>
+                          <button
+                            type="button"
+                            disabled={Boolean(restoringFile)}
+                            onClick={() => handleRestoreBackup(b.filename)}
+                            style={{
+                              padding: '6px 9px', borderRadius: 8, border: 'none',
+                              background: isConfirming ? C.red : C.accent + '22',
+                              color: isConfirming ? '#fff' : C.accent,
+                              fontSize: 11, fontFamily: fb, fontWeight: 700, cursor: restoringFile ? 'wait' : 'pointer',
+                            }}
+                          >
+                            {isRestoring ? 'Restoring…' : isConfirming ? 'Confirm Restore?' : 'Restore'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         <button onClick={handleSave} disabled={loading} style={{
           gridColumn: isDesktop ? '1 / -1' : undefined,
           width: '100%', padding: '16px', background: saved ? C.green : C.text,
@@ -1015,6 +1367,30 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           </div>
         </div>
       )}
+
+      {showNfcPrint && code && code !== '—' && (() => {
+        const origin = typeof window !== 'undefined' && window.location.origin.startsWith('http')
+          ? window.location.origin
+          : 'https://msg-app-mu.vercel.app';
+        const startUrl = `${origin}/start/${code}`;
+        return (
+          <div style={{ position: 'fixed', inset: 0, zIndex: 9999, background: '#fff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif', padding: 24 }}>
+            <h2 style={{ color: '#111', marginBottom: 6 }}>{name || gymName}</h2>
+            <p style={{ color: '#555', fontSize: 15, marginBottom: 20 }}>Tap NFC or Scan QR to Get the Member App</p>
+            <img src={`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(startUrl)}`} style={{ width: 280, height: 280 }} alt="NFC Onboarding QR" />
+            <p style={{ marginTop: 18, fontSize: 14, fontWeight: 'bold', color: '#111' }}>Gym Verification Code: {code}</p>
+            <p style={{ marginTop: 4, fontSize: 12, color: '#666' }}>{startUrl}</p>
+            <div style={{ display: 'flex', gap: 12, marginTop: 32 }}>
+              <button onClick={() => setShowNfcPrint(false)} style={{ padding: '12px 22px', borderRadius: 12, background: '#111', color: '#fff', border: 'none', cursor: 'pointer', fontWeight: 'bold', fontSize: 14 }}>
+                ← Close
+              </button>
+              <button onClick={() => window.print()} style={{ padding: '12px 22px', borderRadius: 12, background: '#E53935', color: '#fff', border: 'none', cursor: 'pointer', fontWeight: 'bold', fontSize: 14, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <PrinterIcon size={15} color="#fff" />Print
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {showPrintView && (
         <div style={{ position: 'fixed', inset: 0, zIndex: 9999, background: '#fff', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontFamily: 'sans-serif' }}>
