@@ -27,9 +27,11 @@ import {
 } from '../components/visuals/index.js';
 import { Card, Lbl, Spinner, UserAvatar, Skeleton } from '../shared/primitives.jsx';
 import { getFBFirestore, serverTimestamp } from '../shared/firebase.js';
+import { useIsDesktop } from '../shared/useIsDesktop.js';
 import MemberDetailSheet from './MemberDetailSheet.jsx';
 
 export default function TrainerView({ gymId, user, onLogout }) {
+  const isDesktop = useIsDesktop();
   const [members, setMembers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -291,7 +293,7 @@ export default function TrainerView({ gymId, user, onLogout }) {
       <div style={{
         background: C.bg, color: C.text, fontFamily: fn,
         display: 'flex', flexDirection: 'column', height: '100dvh',
-        width: '100%', maxWidth: 430, margin: '0 auto', alignItems: 'center', justifyContent: 'center', padding: 24,
+        width: '100%', maxWidth: isDesktop ? '100%' : 430, margin: '0 auto', alignItems: 'center', justifyContent: 'center', padding: 24,
       }}>
         <Spinner size={28} color={C.accent} />
         <div style={{ fontSize: 13, color: C.sub, marginTop: 12 }}>Checking coach access...</div>
@@ -305,7 +307,7 @@ export default function TrainerView({ gymId, user, onLogout }) {
       <div className="msg-motion-page" style={{
         background: C.bg, color: C.text, fontFamily: fn,
         display: 'flex', flexDirection: 'column', height: '100dvh',
-        width: '100%', maxWidth: 430, margin: '0 auto', alignItems: 'center', justifyContent: 'center',
+        width: '100%', maxWidth: isDesktop ? '100%' : 430, margin: '0 auto', alignItems: 'center', justifyContent: 'center',
         padding: '32px 24px', textAlign: 'center', boxSizing: 'border-box',
       }}>
         <div style={{ marginBottom: 16 }}>
@@ -333,9 +335,73 @@ export default function TrainerView({ gymId, user, onLogout }) {
   return (
     <div style={{
       background: C.bg, color: C.text, fontFamily: fn,
-      display: 'flex', flexDirection: 'column', height: '100dvh',
-      width: '100%', maxWidth: 430, margin: '0 auto', overflow: 'hidden', position: 'relative',
+      display: 'flex', flexDirection: isDesktop ? 'row' : 'column', height: '100dvh',
+      width: '100%', maxWidth: isDesktop ? '100%' : 430, margin: '0 auto', overflow: 'hidden', position: 'relative',
     }}>
+      {/* Desktop Left Sidebar */}
+      {isDesktop && (
+        <aside style={{
+          width: 240, flexShrink: 0, height: '100dvh',
+          borderRight: `1px solid ${C.border}`, background: C.s1,
+          display: 'flex', flexDirection: 'column', padding: '20px 14px', boxSizing: 'border-box',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, paddingBottom: 18, borderBottom: `1px solid ${C.border}` }}>
+            <UserAvatar user={user} size={38} fontSize={14} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontFamily: fb, fontSize: 14, fontWeight: 800, color: C.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {user.name || 'Trainer'}
+              </div>
+              <div style={{ fontSize: 10.5, color: C.accent, fontWeight: 700, letterSpacing: '0.05em' }}>COACH PORTAL</div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 18, flex: 1 }}>
+            <button
+              type="button"
+              onClick={() => setTab('dashboard')}
+              className="msg-sidebar-item"
+              style={{
+                width: '100%', display: 'flex', alignItems: 'center', gap: 10,
+                padding: '11px 12px', borderRadius: 12, border: 'none', cursor: 'pointer',
+                background: tab === 'dashboard' ? `${C.accent}1A` : 'transparent',
+                color: tab === 'dashboard' ? C.accent : C.text,
+                fontFamily: fb, fontWeight: tab === 'dashboard' ? 700 : 500, fontSize: 13.5, textAlign: 'left',
+              }}
+            >
+              <BarChartIcon size={18} color={tab === 'dashboard' ? C.accent : C.muted} />
+              <span>Dashboard</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('members')}
+              className="msg-sidebar-item"
+              style={{
+                width: '100%', display: 'flex', alignItems: 'center', gap: 10,
+                padding: '11px 12px', borderRadius: 12, border: 'none', cursor: 'pointer',
+                background: tab === 'members' ? `${C.accent}1A` : 'transparent',
+                color: tab === 'members' ? C.accent : C.text,
+                fontFamily: fb, fontWeight: tab === 'members' ? 700 : 500, fontSize: 13.5, textAlign: 'left',
+              }}
+            >
+              <UsersIcon size={18} color={tab === 'members' ? C.accent : C.muted} />
+              <span>My Squad ({members.length})</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="msg-sidebar-item"
+            style={{
+              width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8,
+              padding: '10px 12px', borderRadius: 12, border: `1px solid ${C.border}`,
+              background: C.s2, color: C.red, fontFamily: fb, fontWeight: 700, fontSize: 13, cursor: 'pointer',
+            }}
+          >
+            <LogoutIcon size={15} color={C.red} /> Sign Out
+          </button>
+        </aside>
+      )}
+
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', height: '100dvh', overflow: 'hidden' }}>
       {/* Offline Banner */}
       {!isOnline && (
         <div style={{
@@ -346,7 +412,8 @@ export default function TrainerView({ gymId, user, onLogout }) {
         </div>
       )}
 
-      {/* Header */}
+      {/* Header (mobile only) */}
+      {!isDesktop && (
       <div style={{
         padding: 'calc(env(safe-area-inset-top, 0px) + 12px) 20px 12px',
         borderBottom: `1px solid ${C.border}`, flexShrink: 0,
@@ -382,9 +449,11 @@ export default function TrainerView({ gymId, user, onLogout }) {
           </button>
         </div>
       </div>
+      )}
 
       {/* Main Content Area */}
-      <div className="msg-scroll" style={{ flex: 1, overflowY: 'auto' }}>
+      <div className="msg-scroll" style={{ flex: 1, overflowY: 'auto', padding: isDesktop ? '24px 32px' : 0 }}>
+        <div style={{ maxWidth: isDesktop ? 1200 : undefined, margin: isDesktop ? '0 auto' : undefined, width: '100%' }}>
         {error ? (
           <div style={{ textAlign: 'center', padding: '60px 24px' }}>
             <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 12 }}><AnimatedWarning size={40} /></div>
@@ -644,8 +713,10 @@ export default function TrainerView({ gymId, user, onLogout }) {
         </div>
       )}
       </div>
+      </div>
 
-      {/* Bottom Navigation */}
+      {/* Bottom Navigation (mobile only) */}
+      {!isDesktop && (
       <div style={{
         display: 'flex', borderTop: `1px solid ${C.border}`, background: C.s1,
         paddingBottom: 'max(14px, calc(env(safe-area-inset-bottom, 0px) + 8px))', flexShrink: 0,
@@ -675,6 +746,8 @@ export default function TrainerView({ gymId, user, onLogout }) {
           <UsersIcon size={20} color={C.accent} />
           Squad ({members.length})
         </button>
+      </div>
+      )}
       </div>
 
       {/* Member Detail Sheet modal */}

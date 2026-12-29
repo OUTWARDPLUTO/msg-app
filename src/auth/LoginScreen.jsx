@@ -3,10 +3,11 @@ import { Capacitor } from '@capacitor/core';
 import { C, fn, fb } from '../shared/theme.js';
 import { getFBAuth, setUserDoc, serverTimestamp } from '../shared/firebase.js';
 import { getBrandConfig } from '../shared/brand.js';
+import { useIsDesktop } from '../shared/useIsDesktop.js';
 import { SocialLogin } from '@capgo/capacitor-social-login';
 import msgLogoExact from '../assets/msg_logo_exact.svg';
 import msgLogoWhite from '../assets/msg_logo_white.svg';
-import { WarningIcon, AnimatedSpinner } from '../components/visuals';
+import { WarningIcon, AnimatedSpinner, CheckCircleIcon, DumbbellIcon, ShieldLockIcon } from '../components/visuals';
 
 const getSocialLoginConfig = () => {
   const webClientId = import.meta.env.VITE_GOOGLE_CLIENT_ID || '924373588150-g5hhp1hiu6db6tduir3fr9ekfqkavhir.apps.googleusercontent.com';
@@ -22,6 +23,7 @@ const getSocialLoginConfig = () => {
 
 export default function LoginScreen({ onLogin, darkMode }) {
   const brand = getBrandConfig();
+  const isDesktop = useIsDesktop();
   const [mode, setMode]       = useState('login');
   const [email, setEmail]     = useState('');
   const [pass, setPass]       = useState('');
@@ -261,20 +263,8 @@ export default function LoginScreen({ onLogin, darkMode }) {
     />
   );
 
-  return (
-    <div className="msg-motion-page" style={{
-      position: 'relative', background: C.bg, color: C.text, fontFamily: fn,
-      display: 'flex', flexDirection: 'column', height: '100dvh', width: '100%', maxWidth: 430,
-      margin: '0 auto', alignItems: 'center', justifyContent: 'center',
-      padding: 'max(24px, env(safe-area-inset-top, 24px)) 24px max(24px, env(safe-area-inset-bottom, 24px))',
-      boxSizing: 'border-box', overflowY: 'auto',
-    }}>
-      {/* Decorative ambient glassmorphic background glow blobs */}
-      <div style={{ position: 'absolute', top: '10%', left: '-15%', width: 280, height: 280, borderRadius: '50%', background: 'radial-gradient(circle, rgba(217,154,43,0.15) 0%, transparent 70%)', filter: 'blur(40px)', pointerEvents: 'none', zIndex: 0 }} />
-      <div style={{ position: 'absolute', bottom: '10%', right: '-15%', width: 300, height: 300, borderRadius: '50%', background: 'radial-gradient(circle, rgba(78,159,255,0.12) 0%, transparent 70%)', filter: 'blur(45px)', pointerEvents: 'none', zIndex: 0 }} />
-
-      {/* Logo */}
-      <div style={{ textAlign: 'center', marginBottom: 32, zIndex: 1 }} className="msg-anim-scalein">
+  const logoBlock = (
+      <div style={{ textAlign: isDesktop ? 'left' : 'center', marginBottom: isDesktop ? 24 : 32, zIndex: 1 }} className="msg-anim-scalein">
         {(brand.isWhiteLabel || brand.isDemoPreview) ? (
           <>
             {brand.isDemoPreview && (
@@ -291,11 +281,11 @@ export default function LoginScreen({ onLogin, darkMode }) {
               <img
                 src={brand.logoUrl}
                 alt={brand.appName || 'Gym Logo'}
-                style={{ height: 72, width: 'auto', maxWidth: 180, objectFit: 'contain', display: 'block', margin: '0 auto', borderRadius: 14 }}
+                style={{ height: 72, width: 'auto', maxWidth: 180, objectFit: 'contain', display: 'block', margin: isDesktop ? '0' : '0 auto', borderRadius: 14 }}
               />
             ) : (
               <div style={{
-                width: 68, height: 68, borderRadius: 20, margin: '0 auto',
+                width: 68, height: 68, borderRadius: 20, margin: isDesktop ? '0' : '0 auto',
                 background: C.accent, color: '#111', fontWeight: 800, fontSize: 28,
                 display: 'flex', alignItems: 'center', justifyContent: 'center',
                 boxShadow: C.accentShadow,
@@ -303,10 +293,10 @@ export default function LoginScreen({ onLogin, darkMode }) {
                 {(brand.appName || 'G').trim().split(/\s+/).slice(0, 2).map(w => w[0]).join('').toUpperCase()}
               </div>
             )}
-            <div style={{ color: C.text, fontSize: 24, fontWeight: 800, marginTop: 14, letterSpacing: '-0.02em' }}>
+            <div style={{ color: C.text, fontSize: isDesktop ? 32 : 24, fontWeight: 800, marginTop: 14, letterSpacing: '-0.02em' }}>
               {brand.appName || 'Your Gym'}
             </div>
-            <div style={{ color: C.sub, fontSize: 13, marginTop: 6, lineHeight: 1.6 }}>
+            <div style={{ color: C.sub, fontSize: 14, marginTop: 6, lineHeight: 1.6 }}>
               {brand.tagline || 'Member & Gym Portal'}
             </div>
           </>
@@ -315,16 +305,18 @@ export default function LoginScreen({ onLogin, darkMode }) {
             <img
               src={darkMode ? msgLogoWhite : msgLogoExact}
               alt="MSG"
-              style={{ height: 72, width: 'auto', objectFit: 'contain', display: 'block', margin: '0 auto' }}
+              style={{ height: isDesktop ? 64 : 72, width: 'auto', objectFit: 'contain', display: 'block', margin: isDesktop ? '0' : '0 auto' }}
             />
-            <div style={{ color: C.sub, fontSize: 13, marginTop: 14, lineHeight: 1.6 }}>Train smart. Eat right. Track everything.</div>
+            {!isDesktop && <div style={{ color: C.sub, fontSize: 13, marginTop: 14, lineHeight: 1.6 }}>Train smart. Eat right. Track everything.</div>}
           </>
         )}
       </div>
+  );
 
-      {/* Card */}
+  const authCard = (
       <div className="msg-anim-fadeup msg-d1" style={{
-        width: '100%', background: C.s2, border: `1px solid ${C.border}`,
+        width: '100%', maxWidth: 420, margin: '0 auto', boxSizing: 'border-box',
+        background: C.s2, border: `1px solid ${C.border}`,
         borderRadius: 24, padding: '22px 20px', boxShadow: C.elevShadow,
         backdropFilter: 'blur(24px)', WebkitBackdropFilter: 'blur(24px)',
         zIndex: 1,
@@ -413,7 +405,77 @@ export default function LoginScreen({ onLogin, darkMode }) {
           Continue with Google
         </button>
       </div>
+  );
 
+  if (isDesktop) {
+    return (
+      <div className="msg-motion-page" style={{
+        position: 'relative', background: C.bg, color: C.text, fontFamily: fn,
+        width: '100%', minHeight: '100dvh', display: 'flex', alignItems: 'center', justifyContent: 'center',
+        padding: '40px 48px', boxSizing: 'border-box', overflow: 'hidden',
+      }}>
+        <div style={{ position: 'absolute', top: '-10%', left: '-5%', width: 420, height: 420, borderRadius: '50%', background: 'radial-gradient(circle, rgba(229,57,53,0.14) 0%, transparent 70%)', filter: 'blur(60px)', pointerEvents: 'none', zIndex: 0 }} />
+        <div style={{ position: 'absolute', bottom: '-10%', right: '-5%', width: 440, height: 440, borderRadius: '50%', background: 'radial-gradient(circle, rgba(78,159,255,0.12) 0%, transparent 70%)', filter: 'blur(65px)', pointerEvents: 'none', zIndex: 0 }} />
+
+        <div style={{
+          position: 'relative', zIndex: 1, width: '100%', maxWidth: 1020,
+          display: 'grid', gridTemplateColumns: '1.1fr 0.9fr', gap: 56, alignItems: 'center',
+        }}>
+          <div>
+            {logoBlock}
+            <h1 style={{ fontSize: 38, fontWeight: 800, color: C.text, lineHeight: 1.15, letterSpacing: '-0.03em', margin: '0 0 14px' }}>
+              Manage your gym, members &amp; renewals in one place.
+            </h1>
+            <p style={{ fontSize: 15, color: C.sub, lineHeight: 1.65, margin: '0 0 28px', maxWidth: 460 }}>
+              Built for modern gyms — owner console on desktop, fast mobile companion on iOS &amp; Android.
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              {[
+                { icon: <CheckCircleIcon size={20} color={C.accent} />, title: 'Automated Renewal Reminders', desc: 'Track fees due and send instant push or WhatsApp reminders.' },
+                { icon: <DumbbellIcon size={20} color={C.accent} />, title: 'Google Form & Live CSV Sync', desc: 'Scan to join, auto-sync sheets, and export master registers.' },
+                { icon: <ShieldLockIcon size={20} color={C.accent} />, title: 'Dedicated Member & Owner Portals', desc: 'Workouts, diet, attendance & staff roles isolated per gym.' },
+              ].map(f => (
+                <div key={f.title} style={{ display: 'flex', alignItems: 'flex-start', gap: 14 }}>
+                  <div style={{
+                    width: 40, height: 40, borderRadius: 12, flexShrink: 0,
+                    background: `${C.accent}18`, border: `1px solid ${C.accent}33`,
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  }}>
+                    {f.icon}
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: C.text, marginBottom: 2 }}>{f.title}</div>
+                    <div style={{ fontSize: 12.5, color: C.sub, lineHeight: 1.5 }}>{f.desc}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            {authCard}
+            <div style={{ color: C.muted, fontSize: 11, marginTop: 14, textAlign: 'center', lineHeight: 1.6 }}>
+              By continuing you agree to our Terms of Service.
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="msg-motion-page" style={{
+      position: 'relative', background: C.bg, color: C.text, fontFamily: fn,
+      display: 'flex', flexDirection: 'column', height: '100dvh', width: '100%', maxWidth: 430,
+      margin: '0 auto', alignItems: 'center', justifyContent: 'center',
+      padding: 'max(24px, env(safe-area-inset-top, 24px)) 24px max(24px, env(safe-area-inset-bottom, 24px))',
+      boxSizing: 'border-box', overflowY: 'auto',
+    }}>
+      {/* Decorative ambient glassmorphic background glow blobs */}
+      <div style={{ position: 'absolute', top: '10%', left: '-15%', width: 280, height: 280, borderRadius: '50%', background: 'radial-gradient(circle, rgba(217,154,43,0.15) 0%, transparent 70%)', filter: 'blur(40px)', pointerEvents: 'none', zIndex: 0 }} />
+      <div style={{ position: 'absolute', bottom: '10%', right: '-15%', width: 300, height: 300, borderRadius: '50%', background: 'radial-gradient(circle, rgba(78,159,255,0.12) 0%, transparent 70%)', filter: 'blur(45px)', pointerEvents: 'none', zIndex: 0 }} />
+      {logoBlock}
+      {authCard}
       <div style={{ color: C.muted, fontSize: 11, marginTop: 14, textAlign: 'center', lineHeight: 1.6, zIndex: 1 }}>
         By continuing you agree to our Terms of Service.
       </div>

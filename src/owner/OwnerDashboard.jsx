@@ -4,6 +4,7 @@ import { AreaChart, Area, XAxis, Tooltip, ResponsiveContainer, CartesianGrid } f
 import { C, fn, fb } from '../shared/theme.js';
 import { Card, Lbl, Spinner, UserAvatar } from '../shared/primitives.jsx';
 import { getFBFirestore, ensureGymCodeIndex, getAuthToken } from '../shared/firebase.js';
+import { useIsDesktop, useIsWide } from '../shared/useIsDesktop.js';
 import { ErrorBoundary } from '../App.jsx';
 import MemberListTab from './MemberListTab.jsx';
 import AlertsTab from './AlertsTab.jsx';
@@ -37,6 +38,10 @@ import {
   CalendarIcon,
   ZapIcon,
   CheckIcon,
+  BarChartIcon,
+  StoreIcon,
+  SunIcon,
+  MoonIcon,
 } from '../components/visuals/index.js';
 
 const NAV = [
@@ -240,7 +245,10 @@ function PremiumPopup({ onClose, onUpgrade }) {
 // ─── Owner Dashboard ──────────────────────────────────────────────────────────
 export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMode, onToggleTheme, subscriptionExpired = false }) {
   const { t } = useTranslation();
+  const isDesktop = useIsDesktop();
+  const isWide = useIsWide();
   const isDark = !C.isLight;
+  const [copiedCodeSide, setCopiedCodeSide] = useState(false);
 
   const [tab, setTab]                     = useState('dashboard');
   const [prevTab, setPrevTab]             = useState(null);
@@ -413,6 +421,422 @@ export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMod
 
   const ownerName = user?.name || user?.displayName || 'Owner';
   const firstName = ownerName.split(' ')[0];
+
+  const PAGE_TITLES = {
+    dashboard: { title: `${getGreeting()}, ${firstName}`, sub: `Here's what's happening at ${gymName || 'your gym'}` },
+    members: { title: 'Members', sub: `${gymName || 'Gym'} member directory & alerts` },
+    attendance: { title: 'Attendance', sub: 'Daily check-ins & gym traffic' },
+    store: { title: 'Store', sub: 'Products & member orders' },
+    memberships: { title: 'Memberships & Fees', sub: 'Plans, renewals & pending payments' },
+    revenue: { title: 'Revenue Analytics', sub: 'Collections & payment history' },
+    alerts: { title: 'Alerts', sub: 'Inactive & expiring member alerts' },
+    trainers: { title: 'Gym Trainers', sub: 'Staff approvals & squad assignments' },
+    campaigns: { title: 'Push Campaigns', sub: 'Broadcast announcements to members' },
+    import: { title: 'CSV Import', sub: 'Bulk upload members from spreadsheets' },
+    settings: { title: 'Gym Settings', sub: 'QR codes, WhatsApp, Google Form CSV & branding' },
+    account: { title: 'Owner Account', sub: 'Profile, PIN lock & sign out' },
+    appSettings: { title: 'App Preferences', sub: 'Theme, language & tutorial' },
+  };
+  const currentMeta = PAGE_TITLES[moreScreen || tab] || PAGE_TITLES.dashboard;
+
+  const pinLockOverlay = pinLocked && (
+    <div style={{
+      position: 'fixed', inset: 0, zIndex: 9998,
+      background: C.bg, display: 'flex', flexDirection: 'column',
+      alignItems: 'center', justifyContent: 'center', padding: 24,
+    }}>
+      <div style={{ fontFamily: fb, fontSize: 22, fontWeight: 800, color: C.text, marginBottom: 6 }}>Owner Dashboard Locked</div>
+      <div style={{ fontSize: 13, color: C.sub, marginBottom: 24 }}>Enter your 4-digit PIN</div>
+      <div style={{ display: 'flex', gap: 14, marginBottom: 14 }}>
+        {[0, 1, 2, 3].map(i => (
+          <div key={i} style={{
+            width: 14, height: 14, borderRadius: '50%',
+            background: i < pinInput.length ? C.accent : C.s3,
+            border: `1px solid ${i < pinInput.length ? C.accent : C.border}`,
+          }} />
+        ))}
+      </div>
+      <div style={{ height: 18, fontSize: 12, color: C.red, marginBottom: 14 }}>{pinError}</div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 72px)', gap: 12 }}>
+        {['1','2','3','4','5','6','7','8','9','','0','del'].map((k, idx) => (
+          k === '' ? <div key={idx} /> : (
+            <button
+              key={k}
+              type="button"
+              onClick={() => k === 'del' ? setPinInput(p => p.slice(0, -1)) : handlePinDigit(k)}
+              style={{
+                height: 60, borderRadius: 16, background: C.s1,
+                border: `1px solid ${C.border}`, color: C.text,
+                fontFamily: fb, fontSize: k === 'del' ? 14 : 22, fontWeight: 700, cursor: 'pointer',
+              }}
+            >
+              {k === 'del' ? '←' : k}
+            </button>
+          )
+        ))}
+      </div>
+      <button
+        type="button"
+        onClick={() => { sessionStorage.removeItem('msg_owner_pin_unlocked'); onLogout?.(); }}
+        style={{ marginTop: 28, background: 'none', border: 'none', color: C.muted, fontSize: 12, fontFamily: fn, cursor: 'pointer' }}
+      >
+        Sign Out
+      </button>
+    </div>
+  );
+
+  const mainContent = (
+    <ErrorBoundary C={C} fn={fn} onRetry={() => setTab('dashboard')}>
+      <div key={moreScreen || tab} className="msg-apple-tab-pane">
+        {tab === 'more' && moreScreen && renderMoreScreen()}
+        {tab === 'more' && !moreScreen && (
+          <MoreTab gymId={gymId} gymName={gymName} ownerUid={user?.uid} onNavigate={handleMoreNavigate} pendingTrainersCount={pendingTrainersCount} />
+        )}
+        {tab === 'dashboard'  && (
+          <DashboardTab
+            gymId={gymId}
+            user={user}
+            gymName={gymName}
+            onNavigate={handleMoreNavigate}
+            onViewMemberProfile={setProfileMember}
+            setTab={setTab}
+            setMembersSubTab={setMembersSubTab}
+            setBackHandler={setChildBackHandler}
+            navigateToMembers={navigateToMembers}
+            navigateToAttendance={navigateToAttendance}
+            navigateToMemberships={navigateToMemberships}
+            navigateToRevenue={navigateToRevenue}
+            isDesktop={isDesktop}
+            isWide={isWide}
+          />
+        )}
+        {tab === 'members'    && (
+          <MemberListTab
+            gymId={gymId}
+            gymCode={gymCode}
+            setBackHandler={setChildBackHandler}
+            onViewMemberProfile={setProfileMember}
+            subTab={membersSubTab}
+            setSubTab={setMembersSubTab}
+            initialActiveTab={membersActiveFilter}
+          />
+        )}
+        {tab === 'attendance' && (
+          <AttendanceTab
+            gymId={gymId}
+            onViewMemberProfile={setProfileMember}
+            initialDateFilter={attendanceDateFilter}
+            onClearDateFilter={() => setAttendanceDateFilter(null)}
+          />
+        )}
+        {tab === 'store'      && <StoreTab gymId={gymId} setBackHandler={setChildBackHandler} />}
+      </div>
+    </ErrorBoundary>
+  );
+
+  if (isDesktop) {
+    const coreNav = [
+      { key: 'dashboard', label: 'Dashboard', active: tab === 'dashboard' && !moreScreen, icon: <OwnerNavIcon id="dashboard" active={tab === 'dashboard' && !moreScreen} />, onClick: () => handleTabChange('dashboard') },
+      { key: 'members', label: 'Members', active: tab === 'members' && !moreScreen, icon: <OwnerNavIcon id="members" active={tab === 'members' && !moreScreen} />, onClick: () => handleTabChange('members') },
+      { key: 'attendance', label: 'Attendance', active: tab === 'attendance' && !moreScreen, icon: <OwnerNavIcon id="attendance" active={tab === 'attendance' && !moreScreen} />, onClick: () => handleTabChange('attendance') },
+      { key: 'memberships', label: 'Memberships & Fees', active: moreScreen === 'memberships', icon: <CreditCardIcon size={20} color={moreScreen === 'memberships' ? C.accent : C.muted} />, onClick: () => handleMoreNavigate('memberships') },
+      { key: 'revenue', label: 'Revenue', active: moreScreen === 'revenue', icon: <BarChartIcon size={20} color={moreScreen === 'revenue' ? C.accent : C.muted} />, onClick: () => handleMoreNavigate('revenue') },
+      { key: 'alerts', label: 'Alerts', active: moreScreen === 'alerts', icon: <WarningIcon size={20} color={moreScreen === 'alerts' ? C.accent : C.muted} />, onClick: () => handleMoreNavigate('alerts') },
+      { key: 'store', label: 'Store', active: tab === 'store' && !moreScreen, icon: <StoreIcon size={20} color={tab === 'store' && !moreScreen ? C.accent : C.muted} />, onClick: () => handleTabChange('store') },
+    ];
+    const opsNav = [
+      { key: 'trainers', label: 'Trainers', badge: pendingTrainersCount, active: moreScreen === 'trainers', icon: <BadgeTrainerIcon size={20} color={moreScreen === 'trainers' ? C.accent : C.muted} />, onClick: () => handleMoreNavigate('trainers') },
+      { key: 'campaigns', label: 'Campaigns', active: moreScreen === 'campaigns', icon: <MegaphoneIcon size={20} color={moreScreen === 'campaigns' ? C.accent : C.muted} />, onClick: () => handleMoreNavigate('campaigns') },
+      { key: 'import', label: 'CSV Import', active: moreScreen === 'import', icon: <UploadCloudIcon size={20} color={moreScreen === 'import' ? C.accent : C.muted} />, onClick: () => handleMoreNavigate('import') },
+      { key: 'settings', label: 'Settings', active: moreScreen === 'settings', icon: <SettingsIcon size={20} color={moreScreen === 'settings' ? C.accent : C.muted} />, onClick: () => handleMoreNavigate('settings') },
+    ];
+
+    const renderNavBtn = (item) => (
+      <button
+        key={item.key}
+        type="button"
+        onClick={item.onClick}
+        className="msg-sidebar-item"
+        style={{
+          width: '100%', display: 'flex', alignItems: 'center', gap: 12,
+          padding: '10px 12px', borderRadius: 12, border: 'none', cursor: 'pointer',
+          background: item.active ? `${C.accent}1A` : 'transparent',
+          color: item.active ? C.accent : C.text,
+          fontFamily: fb, fontSize: 13.5, fontWeight: item.active ? 700 : 500,
+          textAlign: 'left', position: 'relative',
+        }}
+      >
+        <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 22, flexShrink: 0 }}>
+          {item.icon}
+        </span>
+        <span style={{ flex: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          {item.label}
+        </span>
+        {item.badge > 0 && (
+          <span style={{
+            padding: '2px 7px', borderRadius: 99, background: C.orange, color: '#111',
+            fontSize: 10, fontWeight: 800,
+          }}>
+            {item.badge}
+          </span>
+        )}
+      </button>
+    );
+
+    const initials = (gymName || 'MSG').trim().split(/\s+/).slice(0, 2).map(w => w[0]).join('').toUpperCase();
+
+    return (
+      <div className="msg-root" style={{
+        width: '100%', maxWidth: '100%', height: '100dvh',
+        display: 'flex', flexDirection: 'row',
+        background: C.bg, color: C.text, fontFamily: fn, overflow: 'hidden', position: 'relative',
+      }}>
+        <AmbientBackground />
+        {showTutorial && <OwnerTutorial onDone={() => setShowTutorial(false)} />}
+        {pinLockOverlay}
+        {showPremiumPopup && (
+          <PremiumPopup
+            onClose={() => setShowPremiumPopup(false)}
+            onUpgrade={() => { setShowPremiumPopup(false); handleMoreNavigate('settings'); }}
+          />
+        )}
+
+        {/* Left Sidebar */}
+        <aside style={{
+          width: 260, flexShrink: 0, height: '100dvh',
+          borderRight: `1px solid ${C.border}`,
+          background: isDark ? 'rgba(12,12,14,0.92)' : 'rgba(255,255,255,0.92)',
+          backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)',
+          display: 'flex', flexDirection: 'column', zIndex: 20, boxSizing: 'border-box',
+        }}>
+          {/* Brand Header */}
+          <div style={{ padding: '20px 18px 16px', borderBottom: `1px solid ${C.border}` }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div style={{
+                width: 40, height: 40, borderRadius: 12, background: C.accent,
+                color: '#111', fontFamily: fb, fontWeight: 800, fontSize: 15,
+                display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0,
+                boxShadow: C.accentShadow,
+              }}>
+                {initials}
+              </div>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontFamily: fb, fontSize: 15, fontWeight: 800, color: C.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {gymName || 'MSG Gym'}
+                </div>
+                {gymCode ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(gymCode).catch(() => {});
+                      setCopiedCodeSide(true);
+                      setTimeout(() => setCopiedCodeSide(false), 1800);
+                    }}
+                    title="Click to copy gym code"
+                    style={{
+                      marginTop: 3, background: C.s2, border: `1px solid ${C.border}`,
+                      borderRadius: 6, padding: '2px 7px', color: copiedCodeSide ? C.green : C.sub,
+                      fontSize: 10.5, fontFamily: fb, fontWeight: 700, letterSpacing: '0.06em',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {copiedCodeSide ? 'COPIED!' : `CODE: ${gymCode}`}
+                  </button>
+                ) : (
+                  <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>Owner Console</div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Scrollable Nav */}
+          <div className="msg-scroll" style={{ flex: 1, overflowY: 'auto', padding: '14px 12px' }}>
+            <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.08em', padding: '0 10px 8px' }}>
+              Core
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3, marginBottom: 18 }}>
+              {coreNav.map(renderNavBtn)}
+            </div>
+            <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.08em', padding: '0 10px 8px' }}>
+              Operations
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              {opsNav.map(renderNavBtn)}
+            </div>
+          </div>
+
+          {/* Footer */}
+          <div style={{ padding: '14px 12px', borderTop: `1px solid ${C.border}` }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '6px 8px 12px' }}>
+              <UserAvatar user={user} size={34} fontSize={12} />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontSize: 13, fontFamily: fb, fontWeight: 700, color: C.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {ownerName}
+                </div>
+                <div style={{ fontSize: 11, color: C.sub }}>Gym Owner</div>
+              </div>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6 }}>
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                title="Toggle theme"
+                className="msg-sidebar-item"
+                style={{
+                  background: C.s2, border: `1px solid ${C.border}`, borderRadius: 10,
+                  padding: '8px 6px', color: C.text, fontSize: 11, fontFamily: fb, fontWeight: 600,
+                  cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4,
+                }}
+              >
+                {darkMode ? <SunIcon size={14} color={C.text} /> : <MoonIcon size={14} color={C.text} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleMoreNavigate('account')}
+                title="Account"
+                className="msg-sidebar-item"
+                style={{
+                  background: moreScreen === 'account' ? `${C.accent}20` : C.s2,
+                  border: `1px solid ${moreScreen === 'account' ? C.accent + '55' : C.border}`,
+                  borderRadius: 10, padding: '8px 6px', color: C.text, cursor: 'pointer',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                }}
+              >
+                <UserIcon size={14} color={moreScreen === 'account' ? C.accent : C.text} />
+              </button>
+              <button
+                type="button"
+                onClick={onLogout}
+                title="Sign Out"
+                className="msg-sidebar-item"
+                style={{
+                  background: C.s2, border: `1px solid ${C.border}`, borderRadius: 10,
+                  padding: '8px 6px', color: C.red, cursor: 'pointer',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                }}
+              >
+                <LogoutIcon size={14} color={C.red} />
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        {/* Right Main Column */}
+        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', height: '100dvh', overflow: 'hidden', position: 'relative', zIndex: 1 }}>
+          {/* Desktop Top Bar */}
+          <header style={{
+            height: 64, flexShrink: 0, padding: '0 32px',
+            borderBottom: `1px solid ${C.border}`,
+            background: isDark ? 'rgba(10,10,12,0.75)' : 'rgba(255,255,255,0.75)',
+            backdropFilter: 'blur(16px)', WebkitBackdropFilter: 'blur(16px)',
+            display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16,
+          }}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontFamily: fb, fontSize: 19, fontWeight: 800, color: C.text, letterSpacing: '-0.02em', lineHeight: 1.2 }}>
+                {currentMeta.title}
+              </div>
+              <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {currentMeta.sub}
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+              {!isPremium && (
+                <button
+                  onClick={() => setShowPremiumPopup(true)}
+                  className="msg-premium-shimmer msg-press"
+                  style={{
+                    border: 'none', borderRadius: 20, padding: '6px 12px',
+                    color: '#111', fontFamily: fb, fontWeight: 800, fontSize: 11,
+                    cursor: 'pointer', letterSpacing: '0.04em',
+                    boxShadow: `0 2px 8px ${C.accent}55`,
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <StarBadge size={12} color="#111" />PREMIUM
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => handleMoreNavigate('alerts')}
+                title="Alerts"
+                className="msg-sidebar-item"
+                style={{
+                  width: 36, height: 36, borderRadius: 10, background: C.s1,
+                  border: `1px solid ${C.border}`, color: C.text, cursor: 'pointer',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative',
+                }}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+                <div style={{ position: 'absolute', top: 6, right: 7, width: 7, height: 7, background: C.accent, borderRadius: '50%' }} />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                title="Toggle Dark / Light Mode"
+                className="msg-sidebar-item"
+                style={{
+                  width: 36, height: 36, borderRadius: 10, background: C.s1,
+                  border: `1px solid ${C.border}`, color: C.text, cursor: 'pointer',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                }}
+              >
+                {darkMode ? <SunIcon size={17} color={C.text} /> : <MoonIcon size={17} color={C.text} />}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleMoreNavigate('account')}
+                className="msg-sidebar-item"
+                style={{
+                  display: 'flex', alignItems: 'center', gap: 8,
+                  padding: '4px 10px 4px 4px', borderRadius: 99,
+                  background: C.s1, border: `1px solid ${C.border}`, cursor: 'pointer',
+                  color: C.text, fontFamily: fb, fontSize: 12, fontWeight: 700,
+                }}
+              >
+                <UserAvatar user={user} size={28} fontSize={11} />
+                <span>{firstName}</span>
+              </button>
+            </div>
+          </header>
+
+          {subscriptionExpired && !isPremium && moreScreen !== 'settings' && (
+            <div style={{
+              background: C.red + '18', borderBottom: `1px solid ${C.red}44`,
+              padding: '10px 32px', display: 'flex', alignItems: 'center',
+              justifyContent: 'space-between', gap: 12, flexShrink: 0,
+            }}>
+              <div style={{ fontSize: 12.5, fontFamily: fb, fontWeight: 600, color: C.red }}>
+                Your gym subscription has expired. Renew to keep member access active.
+              </div>
+              <button
+                onClick={() => handleMoreNavigate('settings')}
+                className="msg-press"
+                style={{
+                  background: C.red, border: 'none', borderRadius: 8,
+                  padding: '6px 12px', color: '#fff', fontFamily: fb,
+                  fontWeight: 700, fontSize: 11.5, cursor: 'pointer', flexShrink: 0,
+                }}
+              >
+                Renew Now
+              </button>
+            </div>
+          )}
+
+          {/* Main Scrollable Canvas */}
+          <div className="msg-scroll" style={{ flex: 1, overflowY: 'auto', padding: '24px 32px 48px' }}>
+            <div style={{ maxWidth: 1360, margin: '0 auto', width: '100%' }}>
+              {mainContent}
+            </div>
+          </div>
+        </div>
+
+        {profileMember && (
+          <MemberDetailSheet member={profileMember} gymId={gymId} onClose={() => setProfileMember(null)} />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="msg-root" style={{
@@ -681,7 +1105,8 @@ export default function OwnerDashboard({ gymId, gymName, user, onLogout, darkMod
 function DashboardTab({
   gymId, user, gymName, onNavigate, onViewMemberProfile,
   setTab, setMembersSubTab, setBackHandler,
-  navigateToMembers, navigateToAttendance, navigateToMemberships, navigateToRevenue
+  navigateToMembers, navigateToAttendance, navigateToMemberships, navigateToRevenue,
+  isDesktop = false, isWide = false,
 }) {
   const [stats, setStats]           = useState(null);
   const [attendanceLogs, setAttendanceLogs] = useState([]);
@@ -961,10 +1386,10 @@ function DashboardTab({
   const currentPeriodLabel = PERIODS.find(p => p.key === chartPeriod)?.label || 'This Week';
   const todayKey = new Date().toISOString().split('T')[0];
 
-  return (
-    <div style={{ paddingBottom: 110 }}>
-      {/* 2×2 KPI Grid — all cards are clickable with direct drilldown */}
-      <div className="msg-cascade" style={{ padding: '0 20px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 20 }}>
+  const px = isDesktop ? 0 : '0 20px';
+
+  const kpiGrid = (
+    <div className="msg-cascade" style={{ padding: px, display: 'grid', gridTemplateColumns: isDesktop && isWide ? 'repeat(4, 1fr)' : '1fr 1fr', gap: isDesktop ? 16 : 12, marginBottom: isDesktop ? 24 : 20 }}>
         {/* Check-ins → Today's Attendance */}
         <button
           type="button"
@@ -1063,9 +1488,10 @@ function DashboardTab({
           </div>
         </button>
       </div>
+  );
 
-      {/* Member Overview Strip — all 4 indicators are interactive drilldowns */}
-      <div className="msg-fadein-up msg-stagger-2" style={{ padding: '0 20px', marginBottom: 24 }}>
+  const memberOverviewSection = (
+      <div className="msg-fadein-up msg-stagger-2" style={{ padding: px, marginBottom: isDesktop ? 20 : 24 }}>
         <div style={{
           background: isDark ? 'rgba(26, 26, 26, 0.45)' : 'rgba(255, 255, 255, 0.55)',
           backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)',
@@ -1137,9 +1563,9 @@ function DashboardTab({
           </div>
         </div>
       </div>
+  );
 
-      {/* Fees Pending (Fees Baaki) — 1-tap Call & WhatsApp */}
-      {(() => {
+  const feesPendingSection = (() => {
         const nowDate = new Date();
         const monthStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime();
         const joinedThisMonth = rawMembers.filter(m => {
@@ -1170,7 +1596,7 @@ function DashboardTab({
         dueList.sort((a, b) => (a.isPending === b.isPending ? (a.daysLeft ?? 99) - (b.daysLeft ?? 99) : a.isPending ? -1 : 1));
 
         return (
-          <div className="msg-fadein-up msg-stagger-2" style={{ padding: '0 20px', marginBottom: 24 }}>
+          <div className="msg-fadein-up msg-stagger-2" style={{ padding: px, marginBottom: isDesktop ? 20 : 24 }}>
             <div style={{
               background: isDark ? 'rgba(26, 26, 26, 0.45)' : 'rgba(255, 255, 255, 0.55)',
               backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)',
@@ -1203,7 +1629,7 @@ function DashboardTab({
                 <div style={{ fontSize: 12, color: C.green, fontFamily: fn, padding: '6px 2px 2px' }}>All caught up — no pending renewals right now.</div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {dueList.slice(0, 5).map(m => {
+                  {dueList.slice(0, isDesktop ? 10 : 5).map(m => {
                     const digits = String(m.phone || '').replace(/\D/g, '');
                     const waPhone = digits.length === 10 ? `91${digits}` : digits;
                     const waText = encodeURIComponent(
@@ -1255,10 +1681,10 @@ function DashboardTab({
             </div>
           </div>
         );
-      })()}
+      })();
 
-      {/* Check-ins Chart — interactive with clickable data points */}
-      <div className="msg-fadein-up msg-stagger-2" style={{ padding: '0 20px', marginBottom: 28 }}>
+  const chartSection = (
+      <div className="msg-fadein-up msg-stagger-2" style={{ padding: px, marginBottom: isDesktop ? 20 : 28 }}>
         <div className={isDark ? 'msg-glass' : 'msg-glass-light'} style={{ borderRadius: 16, padding: '20px 0 10px' }}>
           <div style={{ padding: '0 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
             <div>
@@ -1296,7 +1722,7 @@ function DashboardTab({
               )}
             </div>
           </div>
-          <div style={{ height: 140, padding: '0 10px', cursor: 'pointer' }}>
+          <div style={{ height: isDesktop ? 230 : 140, padding: '0 10px', cursor: 'pointer' }}>
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={chartData}
@@ -1335,11 +1761,12 @@ function DashboardTab({
           </div>
         </div>
       </div>
+  );
 
-      {/* Quick Actions */}
-      <div className="msg-fadein-up msg-stagger-3" style={{ padding: '0 20px' }}>
+  const quickActionsSection = (
+      <div className="msg-fadein-up msg-stagger-3" style={{ padding: px }}>
         <div style={{ fontSize: 14, fontFamily: fb, fontWeight: 700, color: C.sub, letterSpacing: '0.06em', textTransform: 'uppercase', marginBottom: 14 }}>Quick Actions</div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+        <div style={{ display: isDesktop ? 'grid' : 'flex', gridTemplateColumns: isDesktop ? '1fr 1fr' : undefined, justifyContent: 'space-between', gap: isDesktop ? 12 : 10 }}>
           {[
             { label: 'Add Member', color: C.accent, bg: `${C.accent}18`, onClick: () => navigateToMembers ? navigateToMembers('All', 'directory') : setTab('members'),
               icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke={C.accent} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg> },
@@ -1355,26 +1782,36 @@ function DashboardTab({
               type="button"
               onClick={item.onClick}
               className="msg-card-scale"
-              style={{ flex: 1, background: 'none', border: 'none', padding: 0, cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 7 }}
+              style={{
+                flex: isDesktop ? undefined : 1,
+                background: isDesktop ? C.s1 : 'none',
+                border: isDesktop ? `1px solid ${C.border}` : 'none',
+                borderRadius: isDesktop ? 16 : 0,
+                padding: isDesktop ? '14px 12px' : 0,
+                cursor: 'pointer', display: 'flex',
+                flexDirection: isDesktop ? 'row' : 'column',
+                alignItems: 'center', gap: isDesktop ? 12 : 7,
+                textAlign: isDesktop ? 'left' : 'center',
+              }}
             >
               <div style={{
-                width: 56, height: 56, borderRadius: 16,
+                width: isDesktop ? 44 : 56, height: isDesktop ? 44 : 56, borderRadius: isDesktop ? 12 : 16,
                 background: item.bg,
                 border: `1px solid ${item.color}28`,
                 display: 'flex', alignItems: 'center', justifyContent: 'center',
-                transition: 'transform 0.2s',
+                transition: 'transform 0.2s', flexShrink: 0,
               }}>
                 {item.icon}
               </div>
-              <div style={{ fontSize: 10, fontFamily: fb, color: C.sub, textAlign: 'center', fontWeight: 600, lineHeight: 1.3 }}>{item.label}</div>
+              <div style={{ fontSize: isDesktop ? 13 : 10, fontFamily: fb, color: isDesktop ? C.text : C.sub, textAlign: isDesktop ? 'left' : 'center', fontWeight: isDesktop ? 700 : 600, lineHeight: 1.3 }}>{item.label}</div>
             </button>
           ))}
         </div>
       </div>
-      
-      {/* Recent Activity — tapping checkin opens attendance date, tapping workout/diet opens member profile */}
-      {recentActivity.length > 0 && (
-        <div className="msg-fadein-up msg-stagger-4" style={{ padding: '24px 20px 0' }}>
+  );
+
+  const recentActivitySection = recentActivity.length > 0 && (
+        <div className="msg-fadein-up msg-stagger-4" style={{ padding: isDesktop ? 0 : '24px 20px 0' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
             <div style={{ fontSize: 16, fontFamily: fb, fontWeight: 600, color: C.text }}>Recent Activity</div>
             <button
@@ -1424,7 +1861,40 @@ function DashboardTab({
             ))}
           </div>
         </div>
-      )}
+  );
+
+  if (isDesktop) {
+    return (
+      <div style={{ paddingBottom: 24 }}>
+        {kpiGrid}
+        <div style={{
+          display: 'grid',
+          gridTemplateColumns: isWide ? 'minmax(0, 1.35fr) minmax(0, 1fr)' : '1fr',
+          gap: 20,
+          alignItems: 'start',
+        }}>
+          <div>
+            {memberOverviewSection}
+            {chartSection}
+            {recentActivitySection}
+          </div>
+          <div>
+            {feesPendingSection}
+            {quickActionsSection}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ paddingBottom: 110 }}>
+      {kpiGrid}
+      {memberOverviewSection}
+      {feesPendingSection}
+      {chartSection}
+      {quickActionsSection}
+      {recentActivitySection}
     </div>
   );
 }

@@ -9,8 +9,10 @@ import {
 } from '../components/visuals/index.js';
 import { Card, Lbl, SettingsToggle, Spinner } from '../shared/primitives.jsx';
 import { getFBFirestore, checkSubscription, getAuthToken } from '../shared/firebase.js';
+import { useIsDesktop } from '../shared/useIsDesktop.js';
 
 export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
+  const isDesktop = useIsDesktop();
   const [name, setName] = useState(gymName || '');
   const [threshold, setThreshold] = useState(5);
   const [saved, setSaved] = useState(false);
@@ -330,18 +332,35 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   }, [gymName]);
 
   return (
-    <div style={{ paddingBottom: 100, background: C.bg, minHeight: '100vh' }}>
+    <div style={{ paddingBottom: isDesktop ? 32 : 100, background: isDesktop ? 'transparent' : C.bg, minHeight: isDesktop ? 'auto' : '100vh' }}>
       {/* Header */}
-      <div style={{ padding: 'calc(env(safe-area-inset-top, 0px) + 20px) 20px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <div style={{ padding: isDesktop ? '0 0 20px' : 'calc(env(safe-area-inset-top, 0px) + 20px) 20px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <button onClick={onBack} style={{ background: 'none', border: 'none', color: C.text, padding: 0, cursor: 'pointer', display: 'flex' }}>
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
-          </button>
+          {!isDesktop && (
+            <button onClick={onBack} style={{ background: 'none', border: 'none', color: C.text, padding: 0, cursor: 'pointer', display: 'flex' }}>
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+            </button>
+          )}
           <div style={{ fontFamily: fb, fontSize: 20, fontWeight: 700, color: C.text }}>Settings</div>
         </div>
+        {isDesktop && (
+          <button onClick={handleSave} disabled={loading} style={{
+            padding: '10px 20px', background: saved ? C.green : C.accent,
+            border: 'none', borderRadius: 12, color: '#111', fontFamily: fb, fontWeight: 800,
+            fontSize: 13, cursor: loading ? 'wait' : 'pointer', transition: 'all 0.25s',
+          }}>
+            {loading ? 'Saving…' : saved ? 'Saved!' : 'Save Settings'}
+          </button>
+        )}
       </div>
 
-      <div style={{ padding: '0 20px' }}>
+      <div style={{
+        padding: isDesktop ? 0 : '0 20px',
+        display: isDesktop ? 'grid' : 'block',
+        gridTemplateColumns: isDesktop ? 'repeat(2, minmax(0, 1fr))' : undefined,
+        gap: isDesktop ? 20 : undefined,
+        alignItems: 'start',
+      }}>
         <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16, padding: '20px', marginBottom: 20 }}>
           <div style={{ fontSize: 13, color: C.sub, fontFamily: fb, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', marginBottom: 12 }}>Gym Code & QR</div>
 
@@ -921,6 +940,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
         </div>
 
         <button onClick={handleSave} disabled={loading} style={{
+          gridColumn: isDesktop ? '1 / -1' : undefined,
           width: '100%', padding: '16px', background: saved ? C.green : C.text,
           border: 'none', borderRadius: 16, color: C.bg, fontFamily: fb, fontWeight: 700,
           fontSize: 16, cursor: 'pointer', transition: 'all 0.3s',

@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { C, fn, fb } from '../shared/theme.js';
+import { useIsDesktop } from '../shared/useIsDesktop.js';
 import { Spinner, Skeleton } from '../shared/primitives.jsx';
 import {
   getGymByCode, createGym, createMemberDoc,
@@ -53,6 +54,7 @@ function injectOnboardingCSS() {
 
 export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLogin }) {
   injectOnboardingCSS();
+  const isDesktop = useIsDesktop();
 
   const [screen, setScreen]     = useState('choice');
   const [gymCode, setGymCode]   = useState('');
@@ -455,8 +457,10 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
   const wrap = (children) => (
     <div className="msg-motion-page" style={{
       background: C.bg, color: C.text, fontFamily: fn,
-      height: '100dvh', width: '100%', maxWidth: 430, margin: '0 auto',
-      padding: 'max(32px, calc(env(safe-area-inset-top, 0px) + 20px)) 24px max(24px, calc(env(safe-area-inset-bottom, 0px) + 16px))',
+      height: '100dvh', width: '100%', maxWidth: isDesktop ? 680 : 430, margin: '0 auto',
+      padding: isDesktop
+        ? '48px 36px 36px'
+        : 'max(32px, calc(env(safe-area-inset-top, 0px) + 20px)) 24px max(24px, calc(env(safe-area-inset-bottom, 0px) + 16px))',
       boxSizing: 'border-box', overflowY: 'auto', display: 'flex', flexDirection: 'column',
     }}>
       {logoBlock}

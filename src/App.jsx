@@ -894,15 +894,17 @@ export default function MSG() {
   // ─────────────────────────────────────────────────────────────────────────
 
   const fullPageLoader = (
-    <div style={{ background: C.bg, height: '100dvh', width: '100%', maxWidth: 430, margin: '0 auto', padding: 'env(safe-area-inset-top) 20px 20px', display: 'flex', flexDirection: 'column', gap: 24, justifyContent: 'center', alignItems: 'center' }}>
-      <div className="msg-shimmer" style={{ width: 68, height: 68, borderRadius: '50%', background: C.s2, display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 8 }}>
-        <ZapIcon size={32} color={C.accent} fill />
-      </div>
-      <div style={{ fontFamily: fn, fontSize: 18, fontWeight: 700, color: C.text }}>
-        Verifying Account…
-      </div>
-      <div style={{ fontSize: 13, color: C.sub, textAlign: 'center', maxWidth: 280, lineHeight: 1.5 }}>
-        Checking your profile and gym access. Please hold on.
+    <div style={{ background: C.bg, height: '100dvh', width: '100%', padding: 'env(safe-area-inset-top) 20px 20px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center' }}>
+      <div style={{ width: '100%', maxWidth: 400, display: 'flex', flexDirection: 'column', gap: 24, alignItems: 'center' }}>
+        <div className="msg-shimmer" style={{ width: 68, height: 68, borderRadius: '50%', background: C.s2, display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 8 }}>
+          <ZapIcon size={32} color={C.accent} fill />
+        </div>
+        <div style={{ fontFamily: fn, fontSize: 18, fontWeight: 700, color: C.text }}>
+          Verifying Account…
+        </div>
+        <div style={{ fontSize: 13, color: C.sub, textAlign: 'center', maxWidth: 280, lineHeight: 1.5 }}>
+          Checking your profile and gym access. Please hold on.
+        </div>
       </div>
     </div>
   );
@@ -928,7 +930,8 @@ export default function MSG() {
   // 3. Connection / resolution error state
   if (authStatus === 'resolution_error') {
     return (
-      <div style={{ background: C.bg, height: '100dvh', width: '100%', maxWidth: 430, margin: '0 auto', padding: '32px 24px', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', textAlign: 'center', fontFamily: fn }}>
+      <div style={{ background: C.bg, height: '100dvh', width: '100%', padding: '32px 24px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', textAlign: 'center', fontFamily: fn }}>
+        <div style={{ width: '100%', maxWidth: 400, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
         <div style={{ marginBottom: 16 }}><AnimatedSignal size={56} color={C.accent} /></div>
         <div style={{ fontSize: 20, fontWeight: 800, color: C.text, marginBottom: 8 }}>Connection Problem</div>
         <div style={{ fontSize: 13, color: C.sub, marginBottom: 20, lineHeight: 1.6, maxWidth: 320 }}>
@@ -967,6 +970,7 @@ export default function MSG() {
             Sign Out / Return to Login
           </button>
         </div>
+        </div>
       </div>
     );
   }
@@ -974,7 +978,8 @@ export default function MSG() {
   // 4. Missing profile recovery state (explicit choice to prevent duplicate accounts)
   if (authStatus === 'profile_missing') {
     return (
-      <div style={{ background: C.bg, height: '100dvh', width: '100%', maxWidth: 430, margin: '0 auto', padding: '32px 24px', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', textAlign: 'center', fontFamily: fn }}>
+      <div style={{ background: C.bg, height: '100dvh', width: '100%', padding: '32px 24px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', textAlign: 'center', fontFamily: fn }}>
+        <div style={{ width: '100%', maxWidth: 400, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
         <div style={{ marginBottom: 16 }}><AnimatedSearch size={52} color={C.accent} /></div>
         <div style={{ fontSize: 20, fontWeight: 800, color: C.text, marginBottom: 8 }}>Profile Recovery</div>
         <div style={{ fontSize: 13, color: C.sub, marginBottom: 24, lineHeight: 1.6, maxWidth: 320 }}>
@@ -1014,6 +1019,7 @@ export default function MSG() {
           >
             Sign Out / Switch Account
           </button>
+        </div>
         </div>
       </div>
     );

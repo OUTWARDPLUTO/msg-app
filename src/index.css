@@ -370,3 +370,49 @@ html, body, #root, .msg-root {
   to   { opacity: 1; }
 }
 
+/* ─── Desktop Responsive Web App Utilities (min-width: 900px) ─── */
+@media (min-width: 900px) {
+  .msg-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .msg-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .msg-scroll::-webkit-scrollbar-thumb {
+    background: rgba(140, 140, 150, 0.25);
+    border-radius: 99px;
+  }
+  .msg-scroll::-webkit-scrollbar-thumb:hover {
+    background: rgba(140, 140, 150, 0.42);
+  }
+
+  .msg-sidebar-item {
+    transition: background 0.18s ease, color 0.18s ease !important;
+  }
+  .msg-sidebar-item:hover {
+    background: rgba(140, 140, 150, 0.12) !important;
+  }
+
+  .msg-table-row {
+    transition: background 0.16s ease !important;
+  }
+  .msg-table-row:hover {
+    background: rgba(140, 140, 150, 0.08) !important;
+  }
+
+  @keyframes msgDrawerSlideIn {
+    from {
+      transform: translateX(48px);
+      opacity: 0;
+    }
+    to {
+      transform: translateX(0);
+      opacity: 1;
+    }
+  }
+  .msg-desktop-drawer {
+    animation: msgDrawerSlideIn 0.26s cubic-bezier(0.22, 0.68, 0, 1) both;
+  }
+}
+

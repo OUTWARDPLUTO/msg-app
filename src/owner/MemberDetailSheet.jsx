@@ -13,6 +13,7 @@ import {
 } from '../components/visuals/index.js';
 import { Card, Lbl, ModalShell, Spinner, Skeleton } from '../shared/primitives.jsx';
 import { getFBFirestore, getFBAuth, getAuthToken, recordManualCheckIn, getTodayCheckIn } from '../shared/firebase.js';
+import { useIsDesktop } from '../shared/useIsDesktop.js';
 
 function getJsDate(field) {
   if (!field) return null;
@@ -42,6 +43,7 @@ function firstName(name) {
 }
 
 export default function MemberDetailSheet({ member, gymId, onClose }) {
+  const isDesktop = useIsDesktop();
   const [memberDetail, setMemberDetail] = useState(member);
   const [activity, setActivity] = useState([]);
   const [loadingActivity, setLoadingActivity] = useState(true);
@@ -300,9 +302,48 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
     getFBAuth().then(auth => setCurrentUser(auth.currentUser)).catch(() => {});
   }, []);
 
-  if (activeModal === 'edit') {
+  useEffect(() => {
+    if (!isDesktop) return;
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        if (activeModal) setActiveModal(null);
+        else onClose?.();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isDesktop, activeModal, onClose]);
+
+  const wrapDrawer = (content) => {
+    if (!isDesktop) return content;
     return (
-      <div className="msg-apple-sheet" style={{ position: 'fixed', inset: 0, zIndex: 10000, background: C.bg, display: 'flex', flexDirection: 'column', padding: 20, paddingTop: 'calc(env(safe-area-inset-top, 0px) + 20px)' }}>
+      <div
+        onClick={(e) => { if (e.target === e.currentTarget) onClose?.(); }}
+        style={{
+          position: 'fixed', inset: 0, zIndex: 9999,
+          background: 'rgba(0,0,0,0.55)',
+          backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)',
+          display: 'flex', justifyContent: 'flex-end',
+        }}
+      >
+        <div
+          className="msg-desktop-drawer"
+          style={{
+            width: '100%', maxWidth: 480, height: '100dvh',
+            background: C.bg, borderLeft: `1px solid ${C.border}`,
+            boxShadow: '-12px 0 40px rgba(0,0,0,0.45)',
+            display: 'flex', flexDirection: 'column', position: 'relative', overflow: 'hidden',
+          }}
+        >
+          {content}
+        </div>
+      </div>
+    );
+  };
+
+  if (activeModal === 'edit') {
+    return wrapDrawer(
+      <div className={isDesktop ? '' : 'msg-apple-sheet'} style={{ position: isDesktop ? 'relative' : 'fixed', inset: isDesktop ? undefined : 0, zIndex: isDesktop ? undefined : 10000, flex: isDesktop ? 1 : undefined, height: isDesktop ? '100%' : undefined, background: C.bg, display: 'flex', flexDirection: 'column', padding: 20, paddingTop: isDesktop ? 20 : 'calc(env(safe-area-inset-top, 0px) + 20px)', boxSizing: 'border-box' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 24 }}>
           <div style={{ fontSize: 20, fontFamily: fb, fontWeight: 700, color: C.text }}>Edit Member</div>
           <button onClick={() => { setEditError(''); setActiveModal(null); }} style={{ background: 'none', border: 'none', color: C.text, cursor: 'pointer', display: 'flex', alignItems: 'center' }}><CloseIcon size={18} color={C.text} /></button>
@@ -346,8 +387,8 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
   }
 
   if (activeModal === 'attendance') {
-    return (
-      <div style={{ position: 'fixed', inset: 0, zIndex: 10000, background: C.bg, display: 'flex', flexDirection: 'column' }}>
+    return wrapDrawer(
+      <div style={{ position: isDesktop ? 'relative' : 'fixed', inset: isDesktop ? undefined : 0, zIndex: isDesktop ? undefined : 10000, flex: isDesktop ? 1 : undefined, height: isDesktop ? '100%' : undefined, background: C.bg, display: 'flex', flexDirection: 'column' }}>
         <div style={{ display: 'flex', alignItems: 'center', padding: '16px 20px', borderBottom: `1px solid ${C.border}` }}>
           <button onClick={() => setActiveModal(null)} style={{ background: 'none', border: 'none', color: C.text, padding: 0, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, fontFamily: fn, fontSize: 16, fontWeight: 700 }}>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
@@ -392,8 +433,8 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
   }
 
   if (activeModal === 'membership') {
-    return (
-      <div style={{ position: 'fixed', inset: 0, zIndex: 10000, background: C.bg, display: 'flex', flexDirection: 'column' }}>
+    return wrapDrawer(
+      <div style={{ position: isDesktop ? 'relative' : 'fixed', inset: isDesktop ? undefined : 0, zIndex: isDesktop ? undefined : 10000, flex: isDesktop ? 1 : undefined, height: isDesktop ? '100%' : undefined, background: C.bg, display: 'flex', flexDirection: 'column' }}>
         <div style={{ display: 'flex', alignItems: 'center', padding: '16px 20px', borderBottom: `1px solid ${C.border}` }}>
           <button onClick={() => setActiveModal(null)} style={{ background: 'none', border: 'none', color: C.text, padding: 0, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, fontFamily: fn, fontSize: 16, fontWeight: 700 }}>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
@@ -437,8 +478,8 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
   }
 
   if (activeModal === 'workout') {
-    return (
-      <div style={{ position: 'fixed', inset: 0, zIndex: 10000, background: C.bg, display: 'flex', flexDirection: 'column', padding: 20 }}>
+    return wrapDrawer(
+      <div style={{ position: isDesktop ? 'relative' : 'fixed', inset: isDesktop ? undefined : 0, zIndex: isDesktop ? undefined : 10000, flex: isDesktop ? 1 : undefined, height: isDesktop ? '100%' : undefined, background: C.bg, display: 'flex', flexDirection: 'column', padding: 20, boxSizing: 'border-box' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 24 }}>
           <div style={{ fontSize: 20, fontFamily: fb, fontWeight: 700, color: C.text }}>Workout Plan</div>
           <button onClick={() => setActiveModal(null)} style={{ background: 'none', border: 'none', color: C.text, cursor: 'pointer', display: 'flex', alignItems: 'center' }}><CloseIcon size={18} color={C.text} /></button>
@@ -458,10 +499,11 @@ export default function MemberDetailSheet({ member, gymId, onClose }) {
     );
   }
 
-  return (
-    <div className="msg-apple-sheet" style={{
-      position: 'fixed', inset: 0, zIndex: 9999,
-      paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)',
+  return wrapDrawer(
+    <div className={isDesktop ? '' : 'msg-apple-sheet'} style={{
+      position: isDesktop ? 'relative' : 'fixed', inset: isDesktop ? undefined : 0, zIndex: isDesktop ? undefined : 9999,
+      flex: isDesktop ? 1 : undefined, height: isDesktop ? '100%' : undefined,
+      paddingTop: isDesktop ? 0 : 'env(safe-area-inset-top)', paddingBottom: isDesktop ? 0 : 'env(safe-area-inset-bottom)',
       display: 'flex', flexDirection: 'column', overflowY: 'auto',
       background: C.bg,
     }}>

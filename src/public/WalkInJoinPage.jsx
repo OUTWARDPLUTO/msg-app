@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { C, fn, fb } from '../shared/theme.js';
+import { useIsDesktop } from '../shared/useIsDesktop.js';
 import {
   CheckCircleIcon,
   CreditCardIcon,
@@ -12,6 +13,7 @@ import {
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
 export default function WalkInJoinPage({ code }) {
+  const isDesktop = useIsDesktop();
   const [loading, setLoading] = useState(true);
   const [gym, setGym] = useState(null);
   const [loadError, setLoadError] = useState('');
@@ -127,10 +129,11 @@ export default function WalkInJoinPage({ code }) {
       fontFamily: fn || 'system-ui, sans-serif',
       display: 'flex',
       justifyContent: 'center',
-      padding: 'max(24px, env(safe-area-inset-top, 24px)) 16px max(32px, env(safe-area-inset-bottom, 24px))',
+      alignItems: isDesktop ? 'center' : 'flex-start',
+      padding: isDesktop ? '40px 24px' : 'max(24px, env(safe-area-inset-top, 24px)) 16px max(32px, env(safe-area-inset-bottom, 24px))',
       boxSizing: 'border-box',
     }}>
-      <div style={{ width: '100%', maxWidth: 420 }}>{children}</div>
+      <div style={{ width: '100%', maxWidth: isDesktop ? 520 : 420, boxShadow: isDesktop ? C.elevShadow : 'none', borderRadius: isDesktop ? 24 : 0 }}>{children}</div>
     </div>
   );
 

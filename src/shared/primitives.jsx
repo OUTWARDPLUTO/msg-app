@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { C, fn, fb } from './theme.js';
+import { useIsDesktop } from './useIsDesktop.js';
 
 // ─── UserAvatar ───────────────────────────────────────────────────────────────
 // Renders a circular avatar with the user's profile photo.
@@ -107,16 +108,14 @@ export const Hd = ({ t, s: sub }) => (
 
 // ─── Modal Shell ──────────────────────────────────────────────────────────────
 export function ModalShell({ title, onClose, children }) {
-  const content = (
-    <div className="msg-apple-sheet" style={{
-      position: 'fixed', inset: 0, zIndex: 9999,
-      paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)',
-      display: 'flex', flexDirection: 'column', overflowY: 'auto',
-      background: C.bg,
-    }}>
+  const isDesktop = useIsDesktop();
+
+  const inner = (
+    <>
       <div style={{
         display: 'flex', alignItems: 'center', gap: 14,
-        padding: '16px 20px 12px', borderBottom: `1px solid ${C.border}`, flexShrink: 0,
+        padding: isDesktop ? '18px 24px 14px' : '16px 20px 12px',
+        borderBottom: `1px solid ${C.border}`, flexShrink: 0,
       }}>
         <button
           onClick={onClose}
@@ -128,16 +127,57 @@ export function ModalShell({ title, onClose, children }) {
           }}
         >
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="15 18 9 12 15 6" />
+            {isDesktop ? (
+              <>
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </>
+            ) : (
+              <polyline points="15 18 9 12 15 6" />
+            )}
           </svg>
         </button>
-        <div style={{ fontFamily: fn, fontSize: 28, color: C.text, letterSpacing: '0.06em', lineHeight: 1 }}>
+        <div style={{ fontFamily: fn, fontSize: isDesktop ? 22 : 28, fontWeight: isDesktop ? 800 : 400, color: C.text, letterSpacing: isDesktop ? '-0.01em' : '0.06em', lineHeight: 1 }}>
           {title}
         </div>
       </div>
       <div className="msg-scroll" style={{ flex: 1, overflowY: 'auto' }}>
         {children}
       </div>
+    </>
+  );
+
+  const content = isDesktop ? (
+    <div
+      onClick={(e) => { if (e.target === e.currentTarget) onClose?.(); }}
+      style={{
+        position: 'fixed', inset: 0, zIndex: 9999,
+        background: 'rgba(0,0,0,0.65)',
+        backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)',
+        display: 'flex', alignItems: 'center', justifyContent: 'center',
+        padding: 24, boxSizing: 'border-box',
+      }}
+    >
+      <div
+        className="msg-scale-up"
+        style={{
+          width: '100%', maxWidth: 580, maxHeight: '88vh',
+          borderRadius: 24, background: C.bg,
+          border: `1px solid ${C.border}`, boxShadow: C.elevShadow,
+          overflow: 'hidden', display: 'flex', flexDirection: 'column',
+        }}
+      >
+        {inner}
+      </div>
+    </div>
+  ) : (
+    <div className="msg-apple-sheet" style={{
+      position: 'fixed', inset: 0, zIndex: 9999,
+      paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)',
+      display: 'flex', flexDirection: 'column', overflowY: 'auto',
+      background: C.bg,
+    }}>
+      {inner}
     </div>
   );
   return createPortal(content, document.body);
