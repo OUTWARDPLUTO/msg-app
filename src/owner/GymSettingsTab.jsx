@@ -20,7 +20,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   const [qrToken, setQrToken] = useState('');
   const [loading, setLoading] = useState(false);
   const [subData, setSubData] = useState(null);
-  const [subPlan, setSubPlan] = useState('monthly'); // 'trial', 'monthly', 'yearly'
+  const [subPlan, setSubPlan] = useState('yearly'); // Annual platform plan (₹5,999/yr)
   const [paymentError, setPaymentError] = useState('');
 
 
@@ -355,19 +355,22 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`,
         },
-        body: JSON.stringify({ plan: subPlan, gymId }),
+        body: JSON.stringify({ plan: 'yearly', gymId }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to create payment order.');
 
+      const rzpKey = import.meta.env.VITE_RAZORPAY_KEY_ID || data.keyId || '';
+      if (!rzpKey) throw new Error('Razorpay Key ID is not configured.');
+
       // 2. Open Razorpay Checkout
       const options = {
-        key: import.meta.env.VITE_RAZORPAY_KEY_ID || '',
+        key: rzpKey,
         amount: data.amount,
-        currency: 'INR',
+        currency: data.currency || 'INR',
         name: 'MSG Gym Platform',
-        description: `${subPlan === 'yearly' ? 'Yearly' : subPlan === 'trial' ? '7-Day Trial' : 'Monthly'} Subscription`,
-        order_id: data.orderId,
+        description: 'Annual Gym Platform Plan (₹5,999 / year)',
+        order_id: data.order_id || data.orderId,
         handler: async (response) => {
           setLoading(true);
           try {
@@ -559,29 +562,34 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           )}
 
           {!subData?.active && (
-            <div style={{ marginTop: 20 }}>
-              <div style={{ display: 'flex', gap: 10, marginBottom: 16 }}>
-                {['trial', 'monthly', 'yearly'].map(plan => (
-                  <button key={plan} onClick={() => setSubPlan(plan)} style={{
-                    flex: 1, padding: '12px 8px',
-                    background: subPlan === plan ? C.accent : 'none',
-                    border: `1px solid ${subPlan === plan ? C.accent : C.border}`,
-                    borderRadius: 12, color: subPlan === plan ? '#111' : C.text,
-                    fontFamily: fb, fontWeight: 700, fontSize: 13, cursor: 'pointer',
-                    textTransform: 'capitalize', transition: 'all 0.2s ease'
+            <div style={{ marginTop: 16 }}>
+              <div style={{
+                background: C.bg, border: `1.5px solid ${C.accent}`, borderRadius: 14,
+                padding: '16px', marginBottom: 14,
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <div style={{ fontFamily: fb, fontSize: 15, fontWeight: 800, color: C.text }}>Annual Platform Plan</div>
+                  <span style={{
+                    fontSize: 10, padding: '3px 8px', borderRadius: 99,
+                    background: `${C.accent}22`, color: C.accent,
+                    fontFamily: fb, fontWeight: 800, letterSpacing: '0.04em',
                   }}>
-                    {plan}
-                    <div style={{ fontSize: 11, marginTop: 6, color: subPlan === plan ? '#111' : C.sub, fontWeight: 600 }}>
-                      {plan === 'trial' ? '₹149' : plan === 'monthly' ? '₹499' : '₹4,199'}
-                    </div>
-                  </button>
-                ))}
+                    ALL-INCLUSIVE
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, marginBottom: 6 }}>
+                  <span style={{ fontFamily: fb, fontSize: 28, fontWeight: 800, color: C.accent }}>₹5,999</span>
+                  <span style={{ fontSize: 13, color: C.sub, fontFamily: fn }}>/ year</span>
+                </div>
+                <div style={{ fontSize: 12, color: C.sub, fontFamily: fn, lineHeight: 1.5 }}>
+                  ~₹500/month billed annually · Branded gym app, desktop &amp; mobile owner console, automated renewal reminders, Google Form/CSV sync &amp; 30-min backups.
+                </div>
               </div>
               <button onClick={handleActivate} disabled={loading} style={{
                 width: '100%', background: C.accent, border: 'none', borderRadius: 12,
-                padding: '14px', color: '#111', fontFamily: fb, fontWeight: 700, fontSize: 15, cursor: loading ? 'wait' : 'pointer',
+                padding: '14px', color: '#111', fontFamily: fb, fontWeight: 800, fontSize: 15, cursor: loading ? 'wait' : 'pointer',
               }}>
-                {loading ? 'Processing...' : `Activate ${subPlan} plan →`}
+                {loading ? 'Processing...' : 'Pay ₹5,999 / year →'}
               </button>
             </div>
           )}

@@ -212,21 +212,19 @@ function PremiumPopup({ onClose, onUpgrade }) {
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 24 }}>
           {[
-            { plan: 'trial',   label: '7-Day Trial', price: '₹149', badge: null },
-            { plan: 'monthly', label: 'Monthly', price: '₹499/mo', badge: null },
-            { plan: 'yearly',  label: 'Yearly',  price: '₹4,199/yr', badge: 'BEST VALUE — Save 30%' },
+            { plan: 'yearly', label: 'Annual Platform Plan', price: '₹5,999/yr', badge: 'ALL-INCLUSIVE · MANAGED SETUP & SUPPORT' },
           ].map(p => (
             <button key={p.plan} onClick={() => onUpgrade(p.plan)} style={{
-              background: p.badge ? C.accent : 'rgba(255,255,255,0.08)',
-              border: `1px solid ${p.badge ? C.accent : 'rgba(255,255,255,0.12)'}`,
-              borderRadius: 16, padding: '16px 20px', cursor: 'pointer',
+              background: C.accent,
+              border: `1px solid ${C.accent}`,
+              borderRadius: 16, padding: '18px 20px', cursor: 'pointer',
               display: 'flex', justifyContent: 'space-between', alignItems: 'center',
             }}>
               <div style={{ textAlign: 'left' }}>
-                <div style={{ fontFamily: fb, fontSize: 16, fontWeight: 700, color: p.badge ? '#111' : '#fff' }}>{p.label}</div>
-                {p.badge && <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: '#111', marginTop: 2, opacity: 0.7 }}>{p.badge}</div>}
+                <div style={{ fontFamily: fb, fontSize: 16, fontWeight: 800, color: '#111' }}>{p.label}</div>
+                <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: '#111', marginTop: 3, opacity: 0.75 }}>{p.badge}</div>
               </div>
-              <div style={{ fontFamily: fb, fontSize: 18, fontWeight: 800, color: p.badge ? '#111' : C.accent }}>{p.price}</div>
+              <div style={{ fontFamily: fb, fontSize: 18, fontWeight: 800, color: '#111' }}>{p.price}</div>
             </button>
           ))}
         </div>

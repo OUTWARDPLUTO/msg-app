@@ -180,10 +180,11 @@ const defaultDeps = (overrides = {}) => ({
   ...overrides,
 });
 
-test('server pricing matches UI plan pricing', () => {
-  assert.equal(PLANS.trial.amount, 14900);
-  assert.equal(PLANS.monthly.amount, 49900);
-  assert.equal(PLANS.yearly.amount, 419900);
+test('server pricing matches UI plan pricing (annual-only ₹5,999)', () => {
+  assert.equal(PLANS.yearly.amount, 599900);
+  assert.equal(PLANS.yearly.days, 365);
+  assert.equal(PLANS.monthly, undefined);
+  assert.equal(PLANS.trial, undefined);
 });
 
 test('unauthenticated requests to protected endpoints return 401', async () => {
@@ -211,27 +212,29 @@ test('/api/create-order validates ownership, plan, gymId, and ignores client amo
     const rNonOwner = await fetch(`${base}/api/create-order`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer other-token' },
-      body: JSON.stringify({ plan: 'monthly', gymId: GYM_ID }),
+      body: JSON.stringify({ plan: 'yearly', gymId: GYM_ID }),
     });
     assert.equal(rNonOwner.status, 403);
 
-    // Invalid plan rejected
-    const rBadPlan = await fetch(`${base}/api/create-order`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
-      body: JSON.stringify({ plan: 'enterprise_free', gymId: GYM_ID }),
-    });
-    assert.equal(rBadPlan.status, 400);
+    // Removed plans (monthly & trial) rejected
+    for (const removed of ['monthly', 'trial', 'enterprise_free']) {
+      const rBadPlan = await fetch(`${base}/api/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+        body: JSON.stringify({ plan: removed, gymId: GYM_ID }),
+      });
+      assert.equal(rBadPlan.status, 400, `Expected 400 for removed/invalid plan "${removed}"`);
+    }
 
     // Invalid gymId rejected
     const rBadGym = await fetch(`${base}/api/create-order`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
-      body: JSON.stringify({ plan: 'monthly', gymId: '../bad' }),
+      body: JSON.stringify({ plan: 'yearly', gymId: '../bad' }),
     });
     assert.equal(rBadGym.status, 400);
 
-    // Valid order ignores client-supplied amount
+    // Valid order ignores client-supplied amount and returns both orderId & order_id
     const rOk = await fetch(`${base}/api/create-order`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
@@ -240,6 +243,8 @@ test('/api/create-order validates ownership, plan, gymId, and ignores client amo
     assert.equal(rOk.status, 200);
     const body = await rOk.json();
     assert.equal(body.amount, PLANS.yearly.amount);
+    assert.equal(body.currency, 'INR');
+    assert.equal(body.order_id, body.orderId);
     assert.equal(lastOrderOpts.amount, PLANS.yearly.amount);
     const saved = (await db.doc(`paymentOrders/${body.orderId}`).get()).data();
     assert.equal(saved.uid, OWNER_UID);
@@ -250,11 +255,11 @@ test('/api/create-order validates ownership, plan, gymId, and ignores client amo
 
 test('/api/verify-payment rejects bad HMAC, wrong owner, ignores forged plan, and is idempotent on replay', async () => {
   await withServer(defaultDeps(), async (base) => {
-    // Owner creates a trial order
+    // Owner creates an annual order (server defaults to yearly)
     const rCreate = await fetch(`${base}/api/create-order`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
-      body: JSON.stringify({ plan: 'trial', gymId: GYM_ID }),
+      body: JSON.stringify({ plan: 'yearly', gymId: GYM_ID }),
     });
     const { orderId } = await rCreate.json();
     const paymentId = 'pay_test_1';
@@ -276,7 +281,7 @@ test('/api/verify-payment rejects bad HMAC, wrong owner, ignores forged plan, an
     });
     assert.equal(rWrongOwner.status, 403);
 
-    // Valid redeem with forged plan='yearly' in body STILL activates only 'trial'
+    // Valid redeem activates yearly plan (365 days)
     const rOk = await fetch(`${base}/api/verify-payment`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
@@ -284,7 +289,6 @@ test('/api/verify-payment rejects bad HMAC, wrong owner, ignores forged plan, an
         razorpay_order_id: orderId,
         razorpay_payment_id: paymentId,
         razorpay_signature: goodSig,
-        plan: 'yearly',
       }),
     });
     assert.equal(rOk.status, 200);
@@ -294,9 +298,9 @@ test('/api/verify-payment rejects bad HMAC, wrong owner, ignores forged plan, an
     assert.match(d1.gymCode, /^[A-Z0-9]{6}$/);
 
     const userAfter = (await db.doc(`users/${OWNER_UID}`).get()).data();
-    assert.equal(userAfter.subscription.plan, 'trial');
+    assert.equal(userAfter.subscription.plan, 'yearly');
     const firstExpiry = userAfter.subscription.expiresAt;
-    assert.equal(firstExpiry, nowMs + 7 * 86400000);
+    assert.equal(firstExpiry, nowMs + 365 * 86400000);
 
     // Replay returns alreadyProcessed without extending expiry or rotating gymCode
     nowMs += 3 * 86400000;
@@ -316,14 +320,14 @@ test('/api/verify-payment rejects bad HMAC, wrong owner, ignores forged plan, an
 
 test('renewal stacks expiry from existing active expiry and preserves gymCode', async () => {
   const existingExpiry = nowMs + 10 * 86400000;
-  await db.doc(`gyms/${GYM_ID}`).update({ gymCode: 'KEEPME', plan: 'monthly', qrToken: 'join_KEEPME_1' });
-  await db.doc(`users/${OWNER_UID}`).set({ subscription: { status: 'active', plan: 'monthly', expiresAt: existingExpiry } }, { merge: true });
+  await db.doc(`gyms/${GYM_ID}`).update({ gymCode: 'KEEPME', plan: 'yearly', qrToken: 'join_KEEPME_1' });
+  await db.doc(`users/${OWNER_UID}`).set({ subscription: { status: 'active', plan: 'yearly', expiresAt: existingExpiry } }, { merge: true });
 
   await withServer(defaultDeps(), async (base) => {
     const rCreate = await fetch(`${base}/api/create-order`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
-      body: JSON.stringify({ plan: 'monthly', gymId: GYM_ID }),
+      body: JSON.stringify({ plan: 'yearly', gymId: GYM_ID }),
     });
     const { orderId } = await rCreate.json();
     const paymentId = 'pay_renew_1';
@@ -340,7 +344,7 @@ test('renewal stacks expiry from existing active expiry and preserves gymCode', 
     const d = await rVerify.json();
     assert.equal(d.gymCode, 'KEEPME');
     const userAfter = (await db.doc(`users/${OWNER_UID}`).get()).data();
-    assert.equal(userAfter.subscription.expiresAt, existingExpiry + 30 * 86400000);
+    assert.equal(userAfter.subscription.expiresAt, existingExpiry + 365 * 86400000);
   });
 });
 
@@ -349,7 +353,7 @@ test('/api/razorpay-webhook verifies signature and fulfills payment.captured ide
     const rCreate = await fetch(`${base}/api/create-order`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
-      body: JSON.stringify({ plan: 'monthly', gymId: GYM_ID }),
+      body: JSON.stringify({ plan: 'yearly', gymId: GYM_ID }),
     });
     const { orderId } = await rCreate.json();
 
@@ -375,7 +379,7 @@ test('/api/razorpay-webhook verifies signature and fulfills payment.captured ide
 
     const userAfter = (await db.doc(`users/${OWNER_UID}`).get()).data();
     assert.equal(userAfter.subscription.status, 'active');
-    assert.equal(userAfter.subscription.plan, 'monthly');
+    assert.equal(userAfter.subscription.plan, 'yearly');
     const firstExpiry = userAfter.subscription.expiresAt;
 
     // Duplicate webhook delivery must be a no-op

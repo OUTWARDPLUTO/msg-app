@@ -63,7 +63,7 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
   const [error, setError]       = useState('');
   const [createdGym, setCreatedGym] = useState(null);
   const [copied, setCopied]     = useState(false);
-  const [subPlan, setSubPlan]   = useState(null); // 'monthly'|'yearly'
+  const [subPlan, setSubPlan]   = useState('yearly'); // Annual platform plan (₹5,999/yr)
   const [showClose, setShowClose] = useState(false);
 
   // Scanner States for QR Join
@@ -346,19 +346,22 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`,
         },
-        body: JSON.stringify({ plan: subPlan, gymId: createdGym.id })
+        body: JSON.stringify({ plan: 'yearly', gymId: createdGym.id })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Failed to create order");
 
+      const rzpKey = import.meta.env.VITE_RAZORPAY_KEY_ID || data.keyId || '';
+      if (!rzpKey) throw new Error('Razorpay Key ID is not configured.');
+
       // 2. Open Razorpay Checkout widget
       const options = {
-        key: import.meta.env.VITE_RAZORPAY_KEY_ID || '',
+        key: rzpKey,
         amount: data.amount,
-        currency: "INR",
+        currency: data.currency || "INR",
         name: "MSG Gym Platform",
-        description: `${subPlan === 'yearly' ? 'Yearly' : subPlan === 'trial' ? '7-Day Trial' : 'Monthly'} Subscription`,
-        order_id: data.orderId,
+        description: "Annual Gym Platform Plan (₹5,999 / year)",
+        order_id: data.order_id || data.orderId,
         handler: async function (response) {
           // 3. Send signature to backend for verification (server derives uid & plan from paymentOrders)
           setScreen('loading');
@@ -583,113 +586,39 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
         </div>
       </div>
 
-      {/* 7-Day Trial Plan */}
-      <button
-        className={`ob-choice ob-card-2 ob-btn`}
-        onClick={() => setSubPlan('trial')}
+      {/* Annual Platform Plan */}
+      <div
+        className="ob-card-2"
         style={{
-          width: '100%', padding: '16px 20px', marginBottom: 12, textAlign: 'left',
-          background: subPlan === 'trial'
-            ? `linear-gradient(135deg, ${C.accent}22, ${C.accent}0A)`
-            : C.s2,
-          border: `2px solid ${subPlan === 'trial' ? C.accent : C.border}`,
-          borderRadius: 18, cursor: 'pointer',
-          boxShadow: subPlan === 'trial' ? `0 0 0 3px ${C.accent}22, ${C.cardShadow}` : C.cardShadow,
-          transition: 'all 0.25s',
+          width: '100%', boxSizing: 'border-box', padding: '18px 20px', marginBottom: 20, textAlign: 'left',
+          background: `linear-gradient(135deg, ${C.accent}22, ${C.accent}0A)`,
+          border: `2px solid ${C.accent}`,
+          borderRadius: 18,
+          boxShadow: `0 0 0 3px ${C.accent}22`,
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-              <span style={{ display: "inline-flex", alignItems: "center" }}><AnimatedStopwatch size={20} color={subPlan === "trial" ? C.accent : C.muted} running={false} /></span>
-              <span style={{ fontFamily: fn, fontSize: 16, fontWeight: 800, color: subPlan === 'trial' ? C.accent : C.text }}>7-Day Trial</span>
-              {subPlan === 'trial' && <CheckIcon size={14} color={C.accent} strokeWidth={3} />}
-            </div>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-              <span style={{ fontFamily: fn, fontSize: 28, fontWeight: 800, color: C.accent }}>₹149</span>
-            </div>
-          </div>
-          <div style={{ textAlign: 'right', flexShrink: 0 }}>
-            <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.06em' }}>1 Week Access</div>
-            <div style={{ fontSize: 11, color: C.sub, marginTop: 4 }}>Test it out</div>
-          </div>
-        </div>
-      </button>
+        <div style={{ display: 'inline-block', marginBottom: 10 }}><StarBadge text="ALL-INCLUSIVE" /></div>
 
-      {/* Monthly Plan */}
-      <button
-        className={`ob-choice ob-card-2 ob-btn`}
-        onClick={() => setSubPlan('monthly')}
-        style={{
-          width: '100%', padding: '18px 20px', marginBottom: 12, textAlign: 'left',
-          background: subPlan === 'monthly'
-            ? `linear-gradient(135deg, ${C.accent}22, ${C.accent}0A)`
-            : C.s2,
-          border: `2px solid ${subPlan === 'monthly' ? C.accent : C.border}`,
-          borderRadius: 18, cursor: 'pointer',
-          boxShadow: subPlan === 'monthly' ? `0 0 0 3px ${C.accent}22, ${C.cardShadow}` : C.cardShadow,
-          transition: 'all 0.25s',
-        }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-              <span style={{ display: "inline-flex", alignItems: "center" }}><CalendarIcon size={20} color={subPlan === "monthly" ? C.accent : C.muted} /></span>
-              <span style={{ fontFamily: fn, fontSize: 16, fontWeight: 800, color: subPlan === 'monthly' ? C.accent : C.text }}>Monthly</span>
-              {subPlan === 'monthly' && <CheckIcon size={14} color={C.accent} strokeWidth={3} />}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center' }}><AnimatedTrophy size={22} /></span>
+              <span style={{ fontFamily: fn, fontSize: 17, fontWeight: 800, color: C.accent }}>Annual Platform Plan</span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-              <span style={{ fontFamily: fn, fontSize: 28, fontWeight: 800, color: C.accent }}>₹499</span>
-              <span style={{ fontSize: 13, color: C.muted }}>/month</span>
-            </div>
-          </div>
-          <div style={{ textAlign: 'right', flexShrink: 0 }}>
-            <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Billed Monthly</div>
-            <div style={{ fontSize: 11, color: C.sub, marginTop: 4 }}>Cancel anytime</div>
-          </div>
-        </div>
-      </button>
-
-      {/* Yearly Plan */}
-      <button
-        className={`ob-choice ob-card-2 ob-btn`}
-        onClick={() => setSubPlan('yearly')}
-        style={{
-          width: '100%', padding: '16px 20px', marginBottom: 20, textAlign: 'left',
-          background: subPlan === 'yearly'
-            ? `linear-gradient(135deg, ${C.accent}22, ${C.accent}0A)`
-            : C.s2,
-          border: `2px solid ${subPlan === 'yearly' ? C.accent : C.border}`,
-          borderRadius: 18, cursor: 'pointer',
-          boxShadow: subPlan === 'yearly' ? `0 0 0 3px ${C.accent}22` : 'none',
-          transition: 'all 0.25s',
-        }}
-      >
-        {/* BEST VALUE badge — inline, not absolute */}
-        <div style={{ display: "inline-block", marginBottom: 10 }}><StarBadge text="BEST VALUE" /></div>
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-              <span style={{ display: "inline-flex", alignItems: "center" }}><AnimatedTrophy size={22} /></span>
-              <span style={{ fontFamily: fn, fontSize: 16, fontWeight: 800, color: subPlan === 'yearly' ? C.accent : C.text }}>Yearly</span>
-              {subPlan === 'yearly' && <CheckIcon size={14} color={C.accent} strokeWidth={3} />}
-            </div>
-            <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-              <span style={{ fontFamily: fn, fontSize: 28, fontWeight: 800, color: C.accent }}>₹4,199</span>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
+              <span style={{ fontFamily: fn, fontSize: 30, fontWeight: 800, color: C.accent }}>₹5,999</span>
               <span style={{ fontSize: 13, color: C.muted }}>/year</span>
             </div>
-            <div style={{ marginTop: 4 }}>
-              <span style={{ fontSize: 12, color: C.muted, textDecoration: 'line-through', marginRight: 6 }}>₹5,988/year</span>
-              <span style={{ fontSize: 11, fontWeight: 700, color: C.green, background: C.green + '20', padding: '1px 7px', borderRadius: 4 }}>30% OFF</span>
+            <div style={{ fontSize: 12, color: C.sub, marginTop: 6, lineHeight: 1.45 }}>
+              Agency-managed platform · Setup, branded app, backups &amp; support included.
             </div>
           </div>
           <div style={{ textAlign: 'right', flexShrink: 0 }}>
-            <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Just ₹350/mo</div>
-            <div style={{ fontSize: 11, color: C.sub, marginTop: 4 }}>Save ₹1,789</div>
+            <div style={{ fontSize: 10, fontFamily: fb, fontWeight: 700, color: C.muted, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Just ₹500/mo</div>
+            <div style={{ fontSize: 11, color: C.green, fontWeight: 700, marginTop: 4 }}>Full Year Access</div>
           </div>
         </div>
-      </button>
+      </div>
 
 
       {/* What's included */}
@@ -712,20 +641,19 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
 
       <button
         onClick={handleActivate}
-        disabled={!subPlan}
         className="ob-btn"
         style={{
           width: '100%', padding: '16px',
-          background: subPlan ? C.accent : C.s4,
-          color: subPlan ? '#111' : C.muted,
+          background: C.accent,
+          color: '#111',
           border: 'none', borderRadius: 14,
           fontFamily: fn, fontWeight: 800, fontSize: 15,
-          cursor: subPlan ? 'pointer' : 'not-allowed',
-          boxShadow: subPlan ? C.accentShadow : 'none',
+          cursor: 'pointer',
+          boxShadow: C.accentShadow,
           transition: 'all 0.2s', marginBottom: 10,
         }}
       >
-        {subPlan ? `Activate ${subPlan === 'monthly' ? 'Monthly' : subPlan === 'yearly' ? 'Yearly' : 'Trial'} Plan →` : 'Select a Plan to Continue'}
+        Pay ₹5,999 &amp; Activate Gym →
       </button>
 
       <div style={{ fontSize: 10, color: C.muted, textAlign: 'center', lineHeight: 1.6 }}>

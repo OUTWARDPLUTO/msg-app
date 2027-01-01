@@ -4,8 +4,8 @@
 //  - Every /api/* route (except /health and the signed Razorpay webhook) requires a Firebase ID token
 //    (Authorization: Bearer <idToken>). The caller's uid comes from the verified token, never from the body.
 //  - Pricing AND the purchased plan are fixed server-side when the order is created and stored in
-//    paymentOrders/{orderId}. verify-payment/webhook look the plan up from that record, so a ₹149 payment
-//    can never be redeemed as a yearly plan, and an order can only be redeemed by the user who created it.
+//    paymentOrders/{orderId}. verify-payment/webhook look the plan up from that record, so an order
+//    can only be redeemed for the annual platform plan (₹5,999 / year) by the user who created it.
 //  - Fulfilment is idempotent (transaction on the order doc): replaying a signature/webhook cannot
 //    extend the subscription twice or rotate the gym code.
 //  - Secrets must be configured; there are no placeholder fallbacks (fail closed).
@@ -19,9 +19,7 @@ const cors = require('cors');
 const crypto = require('crypto');
 
 const PLANS = {
-  trial:   { amount: 14900,  days: 7 },
-  monthly: { amount: 49900,  days: 30 },
-  yearly:  { amount: 419900, days: 365 },
+  yearly: { amount: 599900, days: 365 },
 };
 const DAY_MS = 86400000;
 const AI_MODELS = new Set(['meta-llama/llama-3.3-70b-instruct:free']);
@@ -273,21 +271,31 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
   app.post('/api/create-order', requireAuth, limit('order', 10, 60000), async (req, res) => {
     try {
       if (!db || !razorpay) return res.status(503).json({ error: 'Payments not configured' });
-      const { plan, gymId } = req.body || {};
-      if (!Object.prototype.hasOwnProperty.call(PLANS, plan)) return res.status(400).json({ error: 'Invalid plan' });
+      const plan = req.body?.plan || 'yearly';
+      const { gymId } = req.body || {};
+      if (!Object.prototype.hasOwnProperty.call(PLANS, plan)) {
+        return res.status(400).json({ error: 'Invalid plan. Only the annual plan (₹5,999/year) is available.' });
+      }
       if (typeof gymId !== 'string' || !/^[A-Za-z0-9]{10,40}$/.test(gymId)) return res.status(400).json({ error: 'Invalid gym' });
 
       const gymSnap = await db.doc(`gyms/${gymId}`).get();
       if (!gymSnap.exists || gymSnap.data().ownerUid !== req.uid) return res.status(403).json({ error: 'You do not own this gym' });
 
       const amount = PLANS[plan].amount; // never taken from the client
+      if (!Number.isFinite(amount) || amount < 100) return res.status(400).json({ error: 'Invalid order amount' });
       const order = await razorpay.orders.create({
         amount, currency: 'INR',
         receipt: `msg_${crypto.randomBytes(8).toString('hex')}`, // Razorpay limits receipt to 40 chars
         notes: { gymId, uid: req.uid, plan },
       });
       await db.doc(`paymentOrders/${order.id}`).set({ uid: req.uid, gymId, plan, amount, status: 'created', createdAt: now() });
-      res.json({ orderId: order.id, amount: order.amount });
+      res.json({
+        orderId: order.id,
+        order_id: order.id,
+        amount: order.amount,
+        currency: 'INR',
+        keyId: env.RAZORPAY_KEY_ID || '',
+      });
     } catch (err) { handleErr(res, err, 'Failed to create order'); }
   });
 
@@ -2785,6 +2793,23 @@ module.exports = { createApp, PLANS, AI_MODELS };
 
 // ── Production bootstrap ─────────────────────────────────────────────────────
 if (require.main === module) {
+  // Zero-dependency .env loader (never overrides existing cloud/Render env vars)
+  const fs = require('fs');
+  const path = require('path');
+  const envFile = path.join(__dirname, '.env');
+  if (fs.existsSync(envFile)) {
+    const lines = fs.readFileSync(envFile, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      const val = trimmed.slice(eq + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
+      if (process.env[key] === undefined) process.env[key] = val;
+    }
+  }
+
   const { initializeApp, cert } = require('firebase-admin/app');
   const { getFirestore } = require('firebase-admin/firestore');
   const { getAuth } = require('firebase-admin/auth');
