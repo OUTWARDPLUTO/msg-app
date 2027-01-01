@@ -50,6 +50,10 @@ function hmacHex(secret, data) {
   return crypto.createHmac('sha256', secret).update(data).digest('hex');
 }
 
+function cleanEnv(v) {
+  return String(v || '').trim().replace(/^(['"])(.*)\1$/, '$2');
+}
+
 /** Tiny fixed-window in-memory rate limiter (per process; fine for a single Render instance). */
 function makeLimiter() {
   const hits = new Map();
@@ -128,7 +132,7 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
 
   // ── Razorpay webhook (raw body, signature authenticated, no user token) ────
   app.post('/api/razorpay-webhook', express.raw({ type: '*/*', limit: '256kb' }), async (req, res) => {
-    const secret = env.RAZORPAY_WEBHOOK_SECRET;
+    const secret = cleanEnv(env.RAZORPAY_WEBHOOK_SECRET);
     if (!secret || !db) return res.status(503).json({ error: 'Webhook not configured' });
     const sig = req.get('X-Razorpay-Signature');
     if (!Buffer.isBuffer(req.body) || !sig || !safeEqualHex(hmacHex(secret, req.body), sig)) {
@@ -294,14 +298,24 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
         order_id: order.id,
         amount: order.amount,
         currency: 'INR',
-        keyId: env.RAZORPAY_KEY_ID || '',
+        keyId: cleanEnv(env.RAZORPAY_KEY_ID),
       });
-    } catch (err) { handleErr(res, err, 'Failed to create order'); }
+    } catch (err) {
+      if (err && typeof err.statusCode === 'number' && err.error) {
+        const desc = String(err.error.description || err.error.code || 'Payment gateway error').slice(0, 200);
+        console.error('Razorpay create-order error:', err.statusCode, err.error.code || '', desc);
+        if (err.statusCode === 401) {
+          return res.status(401).json({ error: `Razorpay authentication failed: ${desc}. Check RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Render.` });
+        }
+        return res.status(500).json({ error: `Razorpay error: ${desc}` });
+      }
+      handleErr(res, err, 'Failed to create order');
+    }
   });
 
   app.post('/api/verify-payment', requireAuth, limit('verify', 20, 60000), async (req, res) => {
     try {
-      const secret = env.RAZORPAY_KEY_SECRET;
+      const secret = cleanEnv(env.RAZORPAY_KEY_SECRET);
       if (!secret || !db) return res.status(503).json({ error: 'Payments not configured' });
       const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = req.body || {};
       if (![orderId, paymentId, signature].every(v => typeof v === 'string' && v.length > 0 && v.length < 200)) {
@@ -696,9 +710,11 @@ function createApp({ db, verifyIdToken, deleteAuthUser, messaging, razorpay, env
   }
 
   async function createRazorpayPaymentLink({ amountPaise, description, customerName, customerPhone, notes = {} }) {
-    if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) return null;
+    const rzpId = cleanEnv(env.RAZORPAY_KEY_ID);
+    const rzpSecret = cleanEnv(env.RAZORPAY_KEY_SECRET);
+    if (!rzpId || !rzpSecret) return null;
     if (!Number.isFinite(amountPaise) || amountPaise < 100) return null;
-    const authHeader = 'Basic ' + Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString('base64');
+    const authHeader = 'Basic ' + Buffer.from(`${rzpId}:${rzpSecret}`).toString('base64');
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 12000);
     try {
@@ -2833,8 +2849,10 @@ if (require.main === module) {
   } else {
     console.warn('FIREBASE_SERVICE_ACCOUNT_BASE64 missing: authenticated routes will return 503.');
   }
-  const razorpay = (process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET)
-    ? new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET })
+  const rzpKeyId = cleanEnv(process.env.RAZORPAY_KEY_ID);
+  const rzpKeySecret = cleanEnv(process.env.RAZORPAY_KEY_SECRET);
+  const razorpay = (rzpKeyId && rzpKeySecret)
+    ? new Razorpay({ key_id: rzpKeyId, key_secret: rzpKeySecret })
     : null;
   if (!razorpay) console.warn('Razorpay keys missing: payment routes will return 503.');
 

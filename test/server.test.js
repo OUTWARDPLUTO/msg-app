@@ -253,6 +253,46 @@ test('/api/create-order validates ownership, plan, gymId, and ignores client amo
   });
 });
 
+test('/api/create-order surfaces Razorpay API 401 and non-401 errors clearly', async () => {
+  await withServer(defaultDeps({
+    razorpay: {
+      orders: {
+        async create() {
+          throw { statusCode: 401, error: { code: 'BAD_REQUEST_ERROR', description: 'Authentication failed' } };
+        },
+      },
+    },
+  }), async (base) => {
+    const r = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ plan: 'yearly', gymId: GYM_ID }),
+    });
+    assert.equal(r.status, 401);
+    const body = await r.json();
+    assert.match(body.error, /Authentication failed/);
+  });
+
+  await withServer(defaultDeps({
+    razorpay: {
+      orders: {
+        async create() {
+          throw { statusCode: 400, error: { code: 'BAD_REQUEST_ERROR', description: 'Your account is not activated for live mode' } };
+        },
+      },
+    },
+  }), async (base) => {
+    const r = await fetch(`${base}/api/create-order`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-token' },
+      body: JSON.stringify({ plan: 'yearly', gymId: GYM_ID }),
+    });
+    assert.equal(r.status, 500);
+    const body = await r.json();
+    assert.match(body.error, /not activated for live mode/);
+  });
+});
+
 test('/api/verify-payment rejects bad HMAC, wrong owner, ignores forged plan, and is idempotent on replay', async () => {
   await withServer(defaultDeps(), async (base) => {
     // Owner creates an annual order (server defaults to yearly)
