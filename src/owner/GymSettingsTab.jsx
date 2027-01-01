@@ -360,7 +360,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Failed to create payment order.');
 
-      const rzpKey = import.meta.env.VITE_RAZORPAY_KEY_ID || data.keyId || '';
+      const rzpKey = data.keyId || import.meta.env.VITE_RAZORPAY_KEY_ID || '';
       if (!rzpKey) throw new Error('Razorpay Key ID is not configured.');
 
       // 2. Open Razorpay Checkout
