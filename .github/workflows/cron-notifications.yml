@@ -24,15 +24,40 @@ jobs:
             echo "::error::CRON_SECRET GitHub Actions secret is not configured. Add the same random value to both Render Environment (CRON_SECRET) and GitHub repo Settings -> Secrets and variables -> Actions -> CRON_SECRET."
             exit 1
           fi
-          # Warm up free-tier Render instance (tolerates cold start)
-          curl -fsS --max-time 60 "$API_URL/health" >/dev/null || true
-          RESPONSE=$(curl -sS --max-time 90 -w "\n%{http_code}" -X POST \
-            -H "Authorization: Bearer $CRON_SECRET" \
-            -H "Content-Type: application/json" \
-            "$API_URL/api/cron/run")
-          CODE=$(echo "$RESPONSE" | tail -n1)
-          BODY=$(echo "$RESPONSE" | sed '$d')
-          echo "HTTP $CODE: $BODY"
-          if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 300 ]; then
-            exit 1
-          fi
+          # Warm up free-tier Render instance and wait for healthy HTTP 200
+          for i in 1 2 3 4; do
+            HEALTH_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 "$API_URL/health" || true)
+            case "$HEALTH_CODE" in
+              ''|*[!0-9]*) HEALTH_CODE=000 ;;
+            esac
+            echo "Health check $i/4: HTTP $HEALTH_CODE"
+            if [ "$HEALTH_CODE" -eq 200 ]; then
+              break
+            fi
+            if [ "$i" -lt 4 ]; then
+              sleep 10
+            fi
+          done
+          # Trigger cron endpoint, retrying only transient network/5xx blips
+          for attempt in 1 2 3; do
+            RESPONSE=$(curl -sS --max-time 90 -w "\n%{http_code}" -X POST \
+              -H "Authorization: Bearer $CRON_SECRET" \
+              -H "Content-Type: application/json" \
+              "$API_URL/api/cron/run" || true)
+            CODE=$(echo "$RESPONSE" | tail -n1)
+            case "$CODE" in
+              ''|*[!0-9]*) CODE=000 ;;
+            esac
+            BODY=$(echo "$RESPONSE" | sed '$d')
+            echo "Attempt $attempt/3 — HTTP $CODE: $BODY"
+            if [ "$CODE" -ge 200 ] && [ "$CODE" -lt 300 ]; then
+              exit 0
+            fi
+            if [ "$CODE" -ge 400 ] && [ "$CODE" -lt 500 ]; then
+              exit 1
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 15
+            fi
+          done
+          exit 1
