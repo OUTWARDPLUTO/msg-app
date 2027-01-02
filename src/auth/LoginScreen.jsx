@@ -8,6 +8,7 @@ import { SocialLogin } from '@capgo/capacitor-social-login';
 import msgLogoExact from '../assets/msg_logo_exact.svg';
 import msgLogoWhite from '../assets/msg_logo_white.svg';
 import { WarningIcon, AnimatedSpinner, CheckCircleIcon, DumbbellIcon, ShieldLockIcon } from '../components/visuals';
+import { LegalModal, LegalFooterLinks } from '../public/LegalPages.jsx';
 
 const getSocialLoginConfig = () => {
   const webClientId = import.meta.env.VITE_GOOGLE_CLIENT_ID || '924373588150-g5hhp1hiu6db6tduir3fr9ekfqkavhir.apps.googleusercontent.com';
@@ -31,6 +32,7 @@ export default function LoginScreen({ onLogin, darkMode }) {
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState('');
   const [resetMsg, setResetMsg] = useState('');
+  const [legalPage, setLegalPage] = useState(null);
   const [fbStatus, setFbStatus] = useState('ready'); // Bundled locally — ready immediately
 
   useEffect(() => {
@@ -455,10 +457,15 @@ export default function LoginScreen({ onLogin, darkMode }) {
           <div>
             {authCard}
             <div style={{ color: C.muted, fontSize: 11, marginTop: 14, textAlign: 'center', lineHeight: 1.6 }}>
-              By continuing you agree to our Terms of Service.
+              By continuing you agree to our{' '}
+              <a href="/terms" onClick={(e) => { e.preventDefault(); setLegalPage('terms'); }} style={{ color: C.sub, textDecoration: 'underline', textUnderlineOffset: 2 }}>Terms &amp; Conditions</a>
+              {' '}and{' '}
+              <a href="/privacy" onClick={(e) => { e.preventDefault(); setLegalPage('privacy'); }} style={{ color: C.sub, textDecoration: 'underline', textUnderlineOffset: 2 }}>Privacy Policy</a>.
             </div>
+            <LegalFooterLinks onOpen={setLegalPage} compact style={{ marginTop: 8 }} keys={['refund', 'shipping', 'contact']} />
           </div>
         </div>
+        <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
       </div>
     );
   }
@@ -477,8 +484,15 @@ export default function LoginScreen({ onLogin, darkMode }) {
       {logoBlock}
       {authCard}
       <div style={{ color: C.muted, fontSize: 11, marginTop: 14, textAlign: 'center', lineHeight: 1.6, zIndex: 1 }}>
-        By continuing you agree to our Terms of Service.
+        By continuing you agree to our{' '}
+        <a href="/terms" onClick={(e) => { e.preventDefault(); setLegalPage('terms'); }} style={{ color: C.sub, textDecoration: 'underline', textUnderlineOffset: 2 }}>Terms &amp; Conditions</a>
+        {' '}and{' '}
+        <a href="/privacy" onClick={(e) => { e.preventDefault(); setLegalPage('privacy'); }} style={{ color: C.sub, textDecoration: 'underline', textUnderlineOffset: 2 }}>Privacy Policy</a>.
       </div>
+      <div style={{ position: 'relative', zIndex: 1, marginTop: 8 }}>
+        <LegalFooterLinks onOpen={setLegalPage} compact keys={['refund', 'shipping', 'contact']} />
+      </div>
+      <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { C, fn, fb } from '../shared/theme.js';
 import { Card, Lbl, SettingsRow } from '../shared/primitives.jsx';
 import { useTranslation } from 'react-i18next';
 import { SunIcon, MoonIcon } from '../components/visuals';
+import { LegalModal, LEGAL_TABS } from '../public/LegalPages.jsx';
 
 const LANGS = [
   { code: 'en-IN', name: 'English', region: 'India', native: 'English' },
@@ -30,6 +31,7 @@ export default function OwnerAppSettingsTab({ darkMode, onToggleTheme, onBack, o
       return localStorage.getItem('msg_lang') || 'en-IN';
     } catch { return 'en-IN'; }
   });
+  const [legalPage, setLegalPage] = useState(null);
 
   const [settings, setSettings] = useState(() => {
     const load = (key, fallback) => {
@@ -246,6 +248,41 @@ export default function OwnerAppSettingsTab({ darkMode, onToggleTheme, onBack, o
           </div>
         </div>
       </div>
+
+      <div style={{ padding: '24px 20px 0' }}>
+        <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 24, padding: '24px' }}>
+          <Lbl text="Legal & Support" style={{ marginBottom: 10 }} />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {LEGAL_TABS.map((tab, idx) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setLegalPage(tab.key)}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  width: '100%',
+                  padding: '13px 4px',
+                  background: 'none',
+                  border: 'none',
+                  borderBottom: idx < LEGAL_TABS.length - 1 ? `1px solid ${C.border}` : 'none',
+                  color: C.text,
+                  fontFamily: fn,
+                  fontSize: 14,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                }}
+              >
+                <span>{tab.label}</span>
+                <span style={{ color: C.muted, fontSize: 16 }}>›</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
     </div>
   );
 }

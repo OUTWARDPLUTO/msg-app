@@ -18,6 +18,7 @@ import {
 } from '../components/visuals/index.js';
 import { Card, Lbl } from './primitives.jsx';
 import { ModalShell } from './ProfileScreen.jsx';
+import { LegalModal, LEGAL_TABS } from '../public/LegalPages.jsx';
 import {
   requestAndRegisterPush,
   disableDeviceNotifications,
@@ -341,6 +342,7 @@ export default function SettingsScreen({ onClose, onResetDiet, onResetWorkout, d
   const [deleteConfirm, setDeleteConfirm] = useState('');
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  const [legalPage, setLegalPage] = useState(null);
 
   const handleDeleteAccount = async () => {
     if (deleteConfirm !== 'DELETE' || deleteLoading) return;
@@ -461,10 +463,43 @@ export default function SettingsScreen({ onClose, onResetDiet, onResetWorkout, d
             </button>
           </div>
         </div>
+        {/* Legal & Support */}
+        <div style={{ marginBottom: 20 }}>
+          <div style={{ color: C.muted, fontSize: 10, fontFamily: fb, fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', padding: '0 0 10px' }}>LEGAL &amp; SUPPORT</div>
+          <div style={{ background: C.s2, border: `1px solid ${C.border}`, borderRadius: 14, overflow: 'hidden' }}>
+            {LEGAL_TABS.map((tab, idx) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setLegalPage(tab.key)}
+                style={{
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '13px 16px',
+                  background: 'transparent',
+                  border: 'none',
+                  borderBottom: idx < LEGAL_TABS.length - 1 ? `1px solid ${C.border}` : 'none',
+                  color: C.text,
+                  fontFamily: fn,
+                  fontSize: 13.5,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                }}
+              >
+                <span>{tab.label}</span>
+                <span style={{ color: C.muted, fontSize: 15 }}>›</span>
+              </button>
+            ))}
+          </div>
+        </div>
         <div style={{ marginTop: 8, padding: '12px 14px', background: C.s2, borderRadius: 12, border: `1px solid ${C.border}` }}>
           <div style={{ fontSize: 11, color: C.muted, textAlign: 'center', lineHeight: 1.5 }}>MSG v1.0 · Settings auto-saved</div>
         </div>
       </div>
+      <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
       {showDeleteModal && (
         <div className="msg-apple-backdrop" style={{ position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,0.8)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
           <div className="msg-apple-dialog" style={{ background: C.s1, border: `1px solid ${C.red}55`, borderRadius: 20, padding: 22, width: '100%', maxWidth: 340 }}>

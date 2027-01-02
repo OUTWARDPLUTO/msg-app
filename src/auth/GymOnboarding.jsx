@@ -29,6 +29,7 @@ import {
   StoreIcon,
   CheckIcon,
 } from '../components/visuals';
+import { LegalModal, LegalFooterLinks } from '../public/LegalPages.jsx';
 
 // ─── Keyframe injector ───────────────────────────────────────────────────────
 function injectOnboardingCSS() {
@@ -58,6 +59,7 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
   const cleanExpectedCode = String(expectedGymCode || '').trim().toUpperCase();
 
   const [screen, setScreen]     = useState(() => (cleanExpectedCode ? 'verify_nfc' : 'choice'));
+  const [legalPage, setLegalPage] = useState(null);
   const [gymCode, setGymCode]   = useState('');
   const [gymName, setGymName]   = useState('');
   const [error, setError]       = useState('');
@@ -659,6 +661,8 @@ export default function GymOnboarding({ user, onGymJoined, darkMode, onBackToLog
       <div style={{ fontSize: 10, color: C.muted, textAlign: 'center', lineHeight: 1.6 }}>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}><LockIcon size={13} color={C.muted} /> Secure payment · Cancel anytime · No hidden fees</span>
       </div>
+      <LegalFooterLinks onOpen={setLegalPage} compact style={{ marginTop: 8 }} />
+      <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
     </>
   );
 

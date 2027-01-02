@@ -15,6 +15,7 @@ import {
 import { AnatomicalFigure } from '../AnatomicalFigure';
 import { Card, Tag, Lbl, ExCard } from './primitives.jsx';
 import { EX } from './constants.js';
+import { LegalModal, LegalFooterLinks } from '../public/LegalPages.jsx';
 
 // ── Inline Hd to avoid import chain failures on Android WebView ───────────────
 const Hd = ({ t, s: sub }) => (
@@ -281,6 +282,7 @@ function ProductDetailSheet({ product, gymId, user, gymInfo, onClose }) {
   const [placing, setPlacing] = useState(false);
   const [orderError, setOrderError] = useState('');
   const [placedOrder, setPlacedOrder] = useState(null);
+  const [legalPage, setLegalPage] = useState(null);
 
   const unitPrice = Number(product.price) || 0;
   const totalAmount = unitPrice * quantity;
@@ -469,9 +471,11 @@ function ProductDetailSheet({ product, gymId, user, gymInfo, onClose }) {
               <LocationPinIcon size={12} color={C.muted} />
               <span>Pick up and complete payment at the front desk</span>
             </div>
+            <LegalFooterLinks onOpen={setLegalPage} compact keys={['terms', 'refund', 'shipping', 'contact']} style={{ marginTop: 12 }} />
           </div>
         )}
       </div>
+      <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
     </div>
   );
 }
@@ -596,6 +600,7 @@ export function MembershipCard({ uid, gymId, setBackHandler }) {
 function PlansBottomSheet({ plans, onClose }) {
   const [selPlan, setSelPlan] = useState(null);
   const [payMethod, setPayMethod] = useState(null);
+  const [legalPage, setLegalPage] = useState(null);
 
   return (
     <div className="msg-apple-backdrop" style={{ position: 'fixed', inset: 0, zIndex: 400, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'flex-end' }}
@@ -657,7 +662,9 @@ function PlansBottomSheet({ plans, onClose }) {
             )}
           </div>
         )}
+        <LegalFooterLinks onOpen={setLegalPage} compact keys={['terms', 'refund', 'shipping', 'contact']} style={{ marginTop: 14 }} />
       </div>
+      <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
     </div>
   );
 }

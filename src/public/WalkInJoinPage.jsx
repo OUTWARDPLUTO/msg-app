@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { C, fn, fb } from '../shared/theme.js';
 import { useIsDesktop } from '../shared/useIsDesktop.js';
+import { LegalModal, LegalFooterLinks } from './LegalPages.jsx';
 import {
   CheckCircleIcon,
   CreditCardIcon,
@@ -32,6 +33,7 @@ export default function WalkInJoinPage({ code }) {
   const [notifying, setNotifying] = useState(false);
   const [notifyResult, setNotifyResult] = useState(null);
   const [paymentRef, setPaymentRef] = useState('');
+  const [legalPage, setLegalPage] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -133,7 +135,11 @@ export default function WalkInJoinPage({ code }) {
       padding: isDesktop ? '40px 24px' : 'max(24px, env(safe-area-inset-top, 24px)) 16px max(32px, env(safe-area-inset-bottom, 24px))',
       boxSizing: 'border-box',
     }}>
-      <div style={{ width: '100%', maxWidth: isDesktop ? 520 : 420, boxShadow: isDesktop ? C.elevShadow : 'none', borderRadius: isDesktop ? 24 : 0 }}>{children}</div>
+      <div style={{ width: '100%', maxWidth: isDesktop ? 520 : 420, boxShadow: isDesktop ? C.elevShadow : 'none', borderRadius: isDesktop ? 24 : 0 }}>
+        {children}
+        <LegalFooterLinks onOpen={setLegalPage} compact style={{ marginTop: 18, paddingBottom: 8 }} />
+      </div>
+      <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
     </div>
   );
 

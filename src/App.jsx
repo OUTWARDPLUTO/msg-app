@@ -79,6 +79,7 @@ import TrainerView      from './owner/TrainerView.jsx';
 import MemberApp from './MemberApp.jsx';
 import WalkInJoinPage from './public/WalkInJoinPage.jsx';
 import StartOnboardingPage, { NFC_START_STORAGE_KEY } from './public/StartOnboardingPage.jsx';
+import { LegalPage, matchLegalPath } from './public/LegalPages.jsx';
 import { Spinner, Skeleton } from './shared/primitives.jsx';
 
 function getPendingNfcStart() {
@@ -164,8 +165,19 @@ export default function MSG() {
   const [gymSubscriptionExpired, setGymSubscriptionExpired] = useState(false);
   const [showProfileSetup, setShowProfileSetup] = useState(false);
   const [nfcBypassed, setNfcBypassed] = useState(false);
+  const [legalPageRoute, setLegalPageRoute] = useState(() => (
+    typeof window !== 'undefined' ? matchLegalPath(window.location.pathname) : null
+  ));
   const profileResolvingRef = useRef(false);
   const lastResolvedUidRef = useRef(null);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setLegalPageRoute(matchLegalPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   // ── Network status listener & offline awareness ────────────────────────────
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
@@ -930,6 +942,20 @@ export default function MSG() {
       </div>
     </div>
   );
+
+  // 0a. Public legal & policy routes (/terms, /privacy, /refund, /shipping, /contact) — no login required
+  if (legalPageRoute) {
+    return (
+      <LegalPage
+        initialPage={legalPageRoute}
+        syncUrl
+        onClose={() => {
+          try { window.history.pushState(null, '', '/'); } catch {}
+          setLegalPageRoute(null);
+        }}
+      />
+    );
+  }
 
   // 0. Public counter QR walk-in registration route (/join/:gymCode) — no login required
   const walkInMatch = typeof window !== 'undefined'

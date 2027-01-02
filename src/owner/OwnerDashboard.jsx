@@ -21,6 +21,7 @@ import AmbientBackground from '../shared/AmbientBackground.jsx';
 import OwnerTutorial from './OwnerTutorial.jsx';
 import RevenueDetail from './RevenueDetail.jsx';
 import OwnerNotifCampaignTab from './OwnerNotifCampaignTab.jsx';
+import { LegalModal, LegalFooterLinks } from '../public/LegalPages.jsx';
 import { useTranslation } from 'react-i18next';
 import {
   CreditCardIcon,
@@ -186,6 +187,7 @@ function OwnerProfileDropdown({ user, gymName, gymCode, onNavigate, pendingTrain
 
 // ─── Premium Popup ─────────────────────────────────────────────────────────────
 function PremiumPopup({ onClose, onUpgrade }) {
+  const [legalPage, setLegalPage] = useState(null);
   return (
     <div style={{
       position: 'fixed', inset: 0, zIndex: 8000,
@@ -229,6 +231,7 @@ function PremiumPopup({ onClose, onUpgrade }) {
           ))}
         </div>
 
+        <LegalFooterLinks onOpen={setLegalPage} compact style={{ marginBottom: 12 }} />
         <button onClick={onClose} style={{
           background: 'none', border: 'none', color: 'rgba(255,255,255,0.35)',
           fontFamily: fn, fontSize: 13, cursor: 'pointer', padding: 8,
@@ -236,6 +239,7 @@ function PremiumPopup({ onClose, onUpgrade }) {
           Maybe later
         </button>
       </div>
+      <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
     </div>
   );
 }

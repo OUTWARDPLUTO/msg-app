@@ -10,6 +10,7 @@ import {
 import { Card, Lbl, SettingsToggle, Spinner } from '../shared/primitives.jsx';
 import { getFBFirestore, checkSubscription, getAuthToken } from '../shared/firebase.js';
 import { useIsDesktop } from '../shared/useIsDesktop.js';
+import { LegalModal, LegalFooterLinks } from '../public/LegalPages.jsx';
 
 export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   const isDesktop = useIsDesktop();
@@ -22,6 +23,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
   const [subData, setSubData] = useState(null);
   const [subPlan, setSubPlan] = useState('yearly'); // Annual platform plan (₹5,999/yr)
   const [paymentError, setPaymentError] = useState('');
+  const [legalPage, setLegalPage] = useState(null);
 
 
   // GPS and QR settings states
@@ -591,6 +593,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
               }}>
                 {loading ? 'Processing...' : 'Pay ₹5,999 / year →'}
               </button>
+              <LegalFooterLinks onOpen={setLegalPage} compact style={{ marginTop: 10 }} />
             </div>
           )}
         </div>
@@ -1160,7 +1163,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           const isBlocked = meta?.lastStatus === 'corruption_blocked';
           const isHealthy = meta?.lastStatus === 'healthy' && backupState.storageConfigured;
           const badgeLabel = !backupState.storageConfigured
-            ? 'Storage Setup Needed'
+            ? 'Pending Setup'
             : isBlocked
             ? 'Corruption Guard Triggered'
             : isHealthy
@@ -1185,7 +1188,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
 
               {!backupState.storageConfigured && (
                 <div style={{ fontSize: 12, color: C.orange, background: C.orange + '14', border: `1px solid ${C.orange}44`, borderRadius: 10, padding: '10px 12px', marginBottom: 12, lineHeight: 1.5, fontFamily: fn }}>
-                  Set <strong>BACKUP_GITHUB_REPO</strong> and <strong>BACKUP_GITHUB_TOKEN</strong> in Render env vars to activate automatic off-site 30-min backups (keeps newest 5 CSVs per gym).
+                  Automated off-site 30-minute cloud backups are being provisioned for your workspace. Once enabled by platform support, up to 5 rolling CSV snapshots will appear here automatically.
                 </div>
               )}
 
@@ -1415,6 +1418,7 @@ export default function GymSettingsTab({ gymId, gymName, ownerUid, onBack }) {
           </div>
         </div>
       )}
+      <LegalModal page={legalPage} onClose={() => setLegalPage(null)} />
     </div>
   );
 }
